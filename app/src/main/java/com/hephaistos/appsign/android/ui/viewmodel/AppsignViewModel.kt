@@ -897,21 +897,42 @@ class AppsignViewModel(
     val manifest = cur.activeBackupManifest ?: return
     if (cur.isRunning) return
     viewModelScope.launch {
-      _osSignState.value = cur.copy(isRunning = true, errorMessage = null, statusMessage = null)
-      runCatching { coordinator.restoreBackups(manifest, cur.activeBackupViaRoot, isPro = false) }
-        .onSuccess { (count, errors) ->
+      _osSignState.value =
+        cur.copy(
+          isRunning = true,
+          progressCurrent = 0,
+          progressTotal = manifest.entries.size,
+          progressLabel = "Restauration .appsign.bak...",
+          errorMessage = null,
+          statusMessage = null,
+        )
+      runCatching {
+        coordinator.restoreBackups(manifest, cur.activeBackupViaRoot, isPro = false) { done, total, label ->
           _osSignState.value =
-            _osSignState.value.copy(
-              isRunning = false,
-              activeBackupManifest = if (errors.isEmpty()) null else manifest,
-              resignReport = null,
-              statusMessage = "Restored $count file(s) to original state.",
-              errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
-            )
+            _osSignState.value.copy(progressCurrent = done, progressTotal = total, progressLabel = label)
         }
-        .onFailure { err ->
-          _osSignState.value = _osSignState.value.copy(isRunning = false, errorMessage = err.message)
-        }
+      }.onSuccess { (count, errors) ->
+        _osSignState.value =
+          _osSignState.value.copy(
+            isRunning = false,
+            progressCurrent = 0,
+            progressTotal = 0,
+            progressLabel = "",
+            activeBackupManifest = if (errors.isEmpty()) null else manifest,
+            resignReport = null,
+            statusMessage = "Restored $count file(s) to original state.",
+            errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+          )
+      }.onFailure { err ->
+        _osSignState.value =
+          _osSignState.value.copy(
+            isRunning = false,
+            progressCurrent = 0,
+            progressTotal = 0,
+            progressLabel = "",
+            errorMessage = err.message,
+          )
+      }
     }
   }
 
@@ -920,20 +941,41 @@ class AppsignViewModel(
     val manifest = cur.activeBackupManifest ?: return
     if (cur.isRunning) return
     viewModelScope.launch {
-      _osSignState.value = cur.copy(isRunning = true, errorMessage = null, statusMessage = null)
-      runCatching { coordinator.deleteBackups(manifest, cur.activeBackupViaRoot, isPro = false) }
-        .onSuccess { (count, errors) ->
+      _osSignState.value =
+        cur.copy(
+          isRunning = true,
+          progressCurrent = 0,
+          progressTotal = manifest.entries.size,
+          progressLabel = "Suppression .appsign.bak...",
+          errorMessage = null,
+          statusMessage = null,
+        )
+      runCatching {
+        coordinator.deleteBackups(manifest, cur.activeBackupViaRoot, isPro = false) { done, total, label ->
           _osSignState.value =
-            _osSignState.value.copy(
-              isRunning = false,
-              activeBackupManifest = if (errors.isEmpty()) null else manifest,
-              statusMessage = "Deleted $count .appsign.bak backup file(s).",
-              errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
-            )
+            _osSignState.value.copy(progressCurrent = done, progressTotal = total, progressLabel = label)
         }
-        .onFailure { err ->
-          _osSignState.value = _osSignState.value.copy(isRunning = false, errorMessage = err.message)
-        }
+      }.onSuccess { (count, errors) ->
+        _osSignState.value =
+          _osSignState.value.copy(
+            isRunning = false,
+            progressCurrent = 0,
+            progressTotal = 0,
+            progressLabel = "",
+            activeBackupManifest = if (errors.isEmpty()) null else manifest,
+            statusMessage = "Deleted $count .appsign.bak backup file(s).",
+            errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+          )
+      }.onFailure { err ->
+        _osSignState.value =
+          _osSignState.value.copy(
+            isRunning = false,
+            progressCurrent = 0,
+            progressTotal = 0,
+            progressLabel = "",
+            errorMessage = err.message,
+          )
+      }
     }
   }
 
@@ -1123,27 +1165,48 @@ class AppsignViewModel(
     val manifest = cur.activeBackupManifest ?: return
     if (cur.isRunning) return
     viewModelScope.launch {
-      _osSignProState.value = cur.copy(isRunning = true, errorMessage = null, statusMessage = null)
+      _osSignProState.value =
+        cur.copy(
+          isRunning = true,
+          progressCurrent = 0,
+          progressTotal = manifest.entries.size,
+          progressLabel = "Restauration .appsign.bak...",
+          errorMessage = null,
+          statusMessage = null,
+        )
       appendOsProUiLog(OsProLogLevel.INFO, "Restauration de ${manifest.entries.size} sauvegarde(s) .appsign.bak...")
-      runCatching { coordinator.restoreBackups(manifest, cur.activeBackupViaRoot, isPro = true) }
-        .onSuccess { (count, errors) ->
-          appendOsProUiLog(
-            if (errors.isEmpty()) OsProLogLevel.OK else OsProLogLevel.WARN,
-            "Restauration terminée : $count fichier(s) remis à l'état initial.",
-          )
+      runCatching {
+        coordinator.restoreBackups(manifest, cur.activeBackupViaRoot, isPro = true) { done, total, label ->
           _osSignProState.value =
-            _osSignProState.value.copy(
-              isRunning = false,
-              activeBackupManifest = if (errors.isEmpty()) null else manifest,
-              resignReport = null,
-              statusMessage = "Restored $count file(s) to original state.",
-              errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
-            )
+            _osSignProState.value.copy(progressCurrent = done, progressTotal = total, progressLabel = label)
         }
-        .onFailure { err ->
-          appendOsProUiLog(OsProLogLevel.ERROR, err.message ?: "Restore error")
-          _osSignProState.value = _osSignProState.value.copy(isRunning = false, errorMessage = err.message)
-        }
+      }.onSuccess { (count, errors) ->
+        appendOsProUiLog(
+          if (errors.isEmpty()) OsProLogLevel.OK else OsProLogLevel.WARN,
+          "Restauration terminée : $count fichier(s) remis à l'état initial.",
+        )
+        _osSignProState.value =
+          _osSignProState.value.copy(
+            isRunning = false,
+            progressCurrent = 0,
+            progressTotal = 0,
+            progressLabel = "",
+            activeBackupManifest = if (errors.isEmpty()) null else manifest,
+            resignReport = null,
+            statusMessage = "Restored $count file(s) to original state.",
+            errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+          )
+      }.onFailure { err ->
+        appendOsProUiLog(OsProLogLevel.ERROR, err.message ?: "Restore error")
+        _osSignProState.value =
+          _osSignProState.value.copy(
+            isRunning = false,
+            progressCurrent = 0,
+            progressTotal = 0,
+            progressLabel = "",
+            errorMessage = err.message,
+          )
+      }
     }
   }
 
@@ -1152,26 +1215,47 @@ class AppsignViewModel(
     val manifest = cur.activeBackupManifest ?: return
     if (cur.isRunning) return
     viewModelScope.launch {
-      _osSignProState.value = cur.copy(isRunning = true, errorMessage = null, statusMessage = null)
+      _osSignProState.value =
+        cur.copy(
+          isRunning = true,
+          progressCurrent = 0,
+          progressTotal = manifest.entries.size,
+          progressLabel = "Suppression .appsign.bak...",
+          errorMessage = null,
+          statusMessage = null,
+        )
       appendOsProUiLog(OsProLogLevel.INFO, "Suppression de ${manifest.entries.size} fichier(s) .appsign.bak...")
-      runCatching { coordinator.deleteBackups(manifest, cur.activeBackupViaRoot, isPro = true) }
-        .onSuccess { (count, errors) ->
-          appendOsProUiLog(
-            if (errors.isEmpty()) OsProLogLevel.OK else OsProLogLevel.WARN,
-            "$count fichier(s) .appsign.bak supprimé(s).",
-          )
+      runCatching {
+        coordinator.deleteBackups(manifest, cur.activeBackupViaRoot, isPro = true) { done, total, label ->
           _osSignProState.value =
-            _osSignProState.value.copy(
-              isRunning = false,
-              activeBackupManifest = if (errors.isEmpty()) null else manifest,
-              statusMessage = "Deleted $count .appsign.bak backup file(s).",
-              errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
-            )
+            _osSignProState.value.copy(progressCurrent = done, progressTotal = total, progressLabel = label)
         }
-        .onFailure { err ->
-          appendOsProUiLog(OsProLogLevel.ERROR, err.message ?: "Delete bak error")
-          _osSignProState.value = _osSignProState.value.copy(isRunning = false, errorMessage = err.message)
-        }
+      }.onSuccess { (count, errors) ->
+        appendOsProUiLog(
+          if (errors.isEmpty()) OsProLogLevel.OK else OsProLogLevel.WARN,
+          "$count fichier(s) .appsign.bak supprimé(s).",
+        )
+        _osSignProState.value =
+          _osSignProState.value.copy(
+            isRunning = false,
+            progressCurrent = 0,
+            progressTotal = 0,
+            progressLabel = "",
+            activeBackupManifest = if (errors.isEmpty()) null else manifest,
+            statusMessage = "Deleted $count .appsign.bak backup file(s).",
+            errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+          )
+      }.onFailure { err ->
+        appendOsProUiLog(OsProLogLevel.ERROR, err.message ?: "Delete bak error")
+        _osSignProState.value =
+          _osSignProState.value.copy(
+            isRunning = false,
+            progressCurrent = 0,
+            progressTotal = 0,
+            progressLabel = "",
+            errorMessage = err.message,
+          )
+      }
     }
   }
 

@@ -332,6 +332,7 @@ class OsSignAndProCoordinator(
           remoteRootDir = File(targetDirPath),
           relativePaths = changedRelPaths,
           createBackups = createBackups,
+          onProgress = onProgress,
         )
       } else {
         rawReport.backupManifest
@@ -521,6 +522,7 @@ class OsSignAndProCoordinator(
             relativePaths = changedRelPaths,
             createBackups = createBackups,
             sidecarRelativePathsToRemove = rawReport.removedSidecarPaths,
+            onProgress = onProgress,
           )
         onLog(
           OsProLogEntry(
@@ -557,11 +559,16 @@ class OsSignAndProCoordinator(
     return finalReport
   }
 
-  suspend fun restoreBackups(manifest: OsBackupManifest, viaRoot: Boolean, isPro: Boolean = false): Pair<Int, List<String>> {
+  suspend fun restoreBackups(
+    manifest: OsBackupManifest,
+    viaRoot: Boolean,
+    isPro: Boolean = false,
+    onProgress: (Int, Int, String) -> Unit = { _, _, _ -> },
+  ): Pair<Int, List<String>> {
     val result =
       withContext(Dispatchers.IO) {
-        if (viaRoot) RootBridge.restoreRootBackups(manifest)
-        else OsSignResignEngine.restoreFromBackups(manifest)
+        if (viaRoot) RootBridge.restoreRootBackups(manifest, onProgress)
+        else OsSignResignEngine.restoreFromBackups(manifest, onProgress)
       }
     if (result.second.isEmpty()) {
       if (isPro) persistedProManifestFile.delete() else persistedManifestFile.delete()
@@ -569,11 +576,16 @@ class OsSignAndProCoordinator(
     return result
   }
 
-  suspend fun deleteBackups(manifest: OsBackupManifest, viaRoot: Boolean, isPro: Boolean = false): Pair<Int, List<String>> {
+  suspend fun deleteBackups(
+    manifest: OsBackupManifest,
+    viaRoot: Boolean,
+    isPro: Boolean = false,
+    onProgress: (Int, Int, String) -> Unit = { _, _, _ -> },
+  ): Pair<Int, List<String>> {
     val result =
       withContext(Dispatchers.IO) {
-        if (viaRoot) RootBridge.deleteRootBackups(manifest)
-        else OsSignResignEngine.deleteBackups(manifest)
+        if (viaRoot) RootBridge.deleteRootBackups(manifest, onProgress)
+        else OsSignResignEngine.deleteBackups(manifest, onProgress)
       }
     if (result.second.isEmpty()) {
       if (isPro) persistedProManifestFile.delete() else persistedManifestFile.delete()

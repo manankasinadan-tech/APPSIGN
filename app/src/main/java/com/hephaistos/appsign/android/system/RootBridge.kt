@@ -7,6 +7,7 @@ import com.hephaistos.appsign.core.ossign.OsSignResignEngine
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -35,7 +36,15 @@ private enum class RootNamespaceMode {
   PLAIN,
 }
 
+private data class RootExecResult(
+  val exitCode: Int,
+  val output: String,
+  val timedOut: Boolean,
+)
+
 object RootBridge {
+
+  private const val ROOT_BATCH_SIZE = 80
 
   @Volatile
   private var resolvedMode: RootNamespaceMode? = null
@@ -49,18 +58,91 @@ object RootBridge {
     }
   }
 
-  private fun startModeProcess(mode: RootNamespaceMode, script: String): Process {
+  /**
+   * Executes a shell script over su without pipe-buffer deadlocks:
+   * - stdin is written and closed on a daemon thread
+   * - stdout+stderr is drained concurrently line-by-line on the caller thread
+   * - a watchdog timer forcibly terminates the process on timeout so readLine() cannot hang forever.
+   */
+  private fun executeWithMode(
+    mode: RootNamespaceMode,
+    script: String,
+    timeoutSeconds: Long,
+    onLine: ((String) -> Unit)? = null,
+  ): RootExecResult {
     val process = buildSuProcessBuilder(mode).redirectErrorStream(true).start()
-    runCatching {
-      process.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
-        writer.write(script)
-        writer.newLine()
-        writer.write("exit")
-        writer.newLine()
-        writer.flush()
+    val finished = AtomicBoolean(false)
+    val timedOut = AtomicBoolean(false)
+
+    val writerThread =
+      Thread {
+        runCatching {
+          process.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.write(script)
+            writer.newLine()
+            writer.write("exit")
+            writer.newLine()
+            writer.flush()
+          }
+        }
+      }.apply {
+        isDaemon = true
+        name = "appsign-su-writer"
+        start()
       }
+
+    val watchdogThread =
+      Thread {
+        try {
+          Thread.sleep(timeoutSeconds * 1000L)
+          if (!finished.get()) {
+            timedOut.set(true)
+            process.destroyForcibly()
+          }
+        } catch (_: InterruptedException) {
+          // Normal completion interrupted watchdog
+        }
+      }.apply {
+        isDaemon = true
+        name = "appsign-su-watchdog"
+        start()
+      }
+
+    val collected = StringBuilder()
+    try {
+      process.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+        while (true) {
+          val line = reader.readLine() ?: break
+          collected.append(line).append('\n')
+          onLine?.invoke(line)
+        }
+      }
+    } catch (_: Exception) {
+      // Stream closed when watchdog destroys a timed-out process
+    } finally {
+      finished.set(true)
+      watchdogThread.interrupt()
+      runCatching { writerThread.join(1_000L) }
     }
-    return process
+
+    val exited =
+      runCatching { process.waitFor(5, TimeUnit.SECONDS) }.getOrDefault(false)
+    if (!exited) {
+      timedOut.set(true)
+      process.destroyForcibly()
+    }
+    val exitCode =
+      if (exited && !timedOut.get()) {
+        runCatching { process.exitValue() }.getOrDefault(-1)
+      } else {
+        -1
+      }
+
+    return RootExecResult(
+      exitCode = exitCode,
+      output = collected.toString(),
+      timedOut = timedOut.get(),
+    )
   }
 
   private fun ensureRootNamespaceMode(): RootNamespaceMode {
@@ -77,15 +159,9 @@ object RootBridge {
     )) {
       val run =
         runCatching {
-          val p = startModeProcess(candidate, testScript)
-          if (!p.waitFor(4, TimeUnit.SECONDS)) {
-            p.destroyForcibly()
-            return@runCatching null
-          }
-          val out = p.inputStream.bufferedReader().readText()
-          if (p.exitValue() == 0 && out.contains("uid=0")) {
-            val cnt = Regex("""__CNT__=(\d+)""").find(out)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            cnt
+          val res = executeWithMode(candidate, testScript, timeoutSeconds = 4)
+          if (!res.timedOut && res.exitCode == 0 && res.output.contains("uid=0")) {
+            Regex("""__CNT__=(\d+)""").find(res.output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
           } else {
             null
           }
@@ -100,27 +176,29 @@ object RootBridge {
     return bestMode
   }
 
-  private fun startRootScript(script: String): Process {
+  private fun executeRootScript(
+    script: String,
+    timeoutSeconds: Long,
+    onLine: ((String) -> Unit)? = null,
+  ): RootExecResult {
     val mode = ensureRootNamespaceMode()
-    return startModeProcess(mode, script)
+    return executeWithMode(mode, script, timeoutSeconds, onLine)
   }
 
   suspend fun probeRootAccess(): RootProbeResult =
     withContext(Dispatchers.IO) {
       resolvedMode = null
       runCatching {
-        val process = startRootScript("id")
-        val finished = process.waitFor(5, TimeUnit.SECONDS)
-        if (!finished) {
-          process.destroyForcibly()
+        val res = executeRootScript("id", timeoutSeconds = 5)
+        if (res.timedOut) {
           return@runCatching RootProbeResult(available = false, error = "su timed out")
         }
-        val output = process.inputStream.bufferedReader().readText().trim()
-        val ok = process.exitValue() == 0 && output.contains("uid=0")
+        val output = res.output.trim()
+        val ok = res.exitCode == 0 && output.contains("uid=0")
         RootProbeResult(
           available = ok,
           identity = if (ok) "$output (${resolvedMode?.name})" else output,
-          error = if (ok) null else output.ifBlank { "Exit code ${process.exitValue()}" },
+          error = if (ok) null else output.ifBlank { "Exit code ${res.exitCode}" },
         )
       }.getOrElse { err ->
         RootProbeResult(available = false, error = err.message ?: "su binary not found")
@@ -130,14 +208,15 @@ object RootBridge {
   suspend fun listInstalledApksViaRoot(): Result<List<RootApkCandidate>> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val process = startRootScript("find /data/app -maxdepth 4 -type f -name 'base.apk' 2>/dev/null | head -n 120")
-        val finished = process.waitFor(10, TimeUnit.SECONDS)
-        if (!finished) {
-          process.destroyForcibly()
+        val res = executeRootScript(
+          "find /data/app -maxdepth 4 -type f -name 'base.apk' 2>/dev/null | head -n 120",
+          timeoutSeconds = 12,
+        )
+        if (res.timedOut) {
           throw IllegalStateException("Root scan timed out.")
         }
-        val lines = process.inputStream.bufferedReader().readLines().filter { it.isNotBlank() }
-        if (process.exitValue() != 0 && lines.isEmpty()) {
+        val lines = res.output.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toList()
+        if (res.exitCode != 0 && lines.isEmpty()) {
           throw IllegalStateException("Root access denied or no APKs accessible.")
         }
         lines.map { path ->
@@ -179,18 +258,16 @@ object RootBridge {
           done
           """.trimIndent()
 
-        val process = startRootScript(script)
-        val finished = process.waitFor(20, TimeUnit.SECONDS)
-        if (!finished) {
-          process.destroyForcibly()
+        val res = executeRootScript(script, timeoutSeconds = 20)
+        if (res.timedOut) {
           throw IllegalStateException("Root directory listing timed out for $normalized")
         }
-        val lines = process.inputStream.bufferedReader().readLines().filter { it.isNotBlank() }
+        val lines = res.output.lineSequence().filter { it.isNotBlank() }.toList()
         val errLine = lines.firstOrNull { it.startsWith("__ERR__:") }
         if (errLine != null) {
           throw IllegalStateException(errLine.removePrefix("__ERR__:"))
         }
-        if (process.exitValue() != 0 && lines.isEmpty()) {
+        if (res.exitCode != 0 && lines.isEmpty()) {
           throw IllegalStateException("Root access denied reading $normalized")
         }
 
@@ -225,15 +302,12 @@ object RootBridge {
       val parentName = File(remotePath).parentFile?.name?.replace(Regex("[^a-zA-Z0-9._-]"), "_") ?: "app"
       val destFile = File(stagingDir, "${parentName}_base.apk")
       val cmd = "cp ${shellQuote(remotePath)} ${shellQuote(destFile.absolutePath)} && chmod 644 ${shellQuote(destFile.absolutePath)}"
-      val process = startRootScript(cmd)
-      val finished = process.waitFor(15, TimeUnit.SECONDS)
-      if (!finished) {
-        process.destroyForcibly()
+      val res = executeRootScript(cmd, timeoutSeconds = 15)
+      if (res.timedOut) {
         throw IllegalStateException("Root copy timed out for $remotePath")
       }
-      if (process.exitValue() != 0 || !destFile.exists()) {
-        val err = process.inputStream.bufferedReader().readText().trim()
-        throw IllegalStateException("Root copy failed: $err")
+      if (res.exitCode != 0 || !destFile.exists()) {
+        throw IllegalStateException("Root copy failed: ${res.output.trim()}")
       }
       destFile
     }
@@ -255,14 +329,11 @@ object RootBridge {
         [ -d "${'$'}SRC" ] || { echo "__ERR__:Directory not found under root: ${'$'}SRC"; exit 1; }
         cd "${'$'}SRC" || { echo "__ERR__:Cannot enter directory: ${'$'}SRC"; exit 1; }
         SYM_CNT=${'$'}(find . -mindepth 1 -type l -prune 2>/dev/null | wc -l | tr -d ' ')
-        COUNT=0
         find . -mindepth 1 -type l -prune -o -type f ! -name '*.appsign.bak' ! -name '*.bak' \( -name '*.apk' -o -name '*.apex' -o -name '*.capex' -o -name '*.jar' -o -name '*.idsig' -o -name '*.xml' -o -name '*.pem' -o -name '*.crt' -o -name '*.cer' -o -name '*.der' -o -name '*.avbpubkey' -o -name '*.pubkey' -o -name '*.conf' -o -name '*.cfg' -o -name '*.json' -o -name '*.txt' -o -name '*.prop' -o -name '*.rc' -o -name '*.policy' -o -name '*.info' \) -print | while IFS= read -r f; do
           rel="${'$'}{f#./}"
           dir_rel="${'$'}(dirname "${'$'}rel")"
           mkdir -p "${'$'}DST/${'$'}dir_rel"
-          if cp -f "${'$'}f" "${'$'}DST/${'$'}rel"; then
-            COUNT=${'$'}((COUNT+1))
-          fi
+          cp -f "${'$'}f" "${'$'}DST/${'$'}rel"
         done
         find . -mindepth 1 -type l -prune -o -type f \( -name '*.odex' -o -name '*.vdex' -o -name '*.art' -o -name '*.fsv_meta' \) -print | while IFS= read -r sf; do
           echo "__SIDECAR__:${'$'}{sf#./}"
@@ -273,18 +344,16 @@ object RootBridge {
         echo "SYMLINKS=${'$'}SYM_CNT"
         echo "STAGED=${'$'}STAGED_REAL"
         """.trimIndent()
-      val process = startRootScript(script)
-      val finished = process.waitFor(180, TimeUnit.SECONDS)
-      if (!finished) {
-        process.destroyForcibly()
+      val res = executeRootScript(script, timeoutSeconds = 240)
+      if (res.timedOut) {
         throw IllegalStateException("Root staging timed out for $cleanRemote")
       }
-      val output = process.inputStream.bufferedReader().readText()
+      val output = res.output
       val errLine = output.lineSequence().firstOrNull { it.startsWith("__ERR__:") }
       if (errLine != null) {
         throw IllegalStateException(errLine.removePrefix("__ERR__:"))
       }
-      if (process.exitValue() != 0) {
+      if (res.exitCode != 0) {
         throw IllegalStateException("Root staging failed: $output")
       }
       val stagedCount = Regex("""STAGED=(\d+)""").find(output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
@@ -309,63 +378,84 @@ object RootBridge {
     relativePaths: List<String>,
     createBackups: Boolean,
     sidecarRelativePathsToRemove: List<String> = emptyList(),
+    onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
   ): OsBackupManifest? =
     withContext(Dispatchers.IO) {
-      if (relativePaths.isEmpty() && sidecarRelativePathsToRemove.isEmpty()) return@withContext null
+      val distinctModified = relativePaths.distinct()
+      val distinctSidecars = sidecarRelativePathsToRemove.distinct()
+      if (distinctModified.isEmpty() && distinctSidecars.isEmpty()) return@withContext null
+
       val backupEntries = mutableListOf<OsBackupEntry>()
-      val commands = StringBuilder()
-      commands.appendLine("set -e")
+      val totalItems = distinctModified.size + distinctSidecars.size
+      var processedItems = 0
 
-      for (rel in relativePaths.distinct()) {
-        val stagedFile = File(stagedRoot, rel)
-        if (!stagedFile.exists() || !stagedFile.isFile) continue
-        val remoteOrig = File(remoteRootDir, rel).absolutePath
-        val remoteBak = "${remoteOrig}${OsSignResignEngine.BACKUP_SUFFIX}"
-        val qStaged = shellQuote(stagedFile.absolutePath)
-        val qOrig = shellQuote(remoteOrig)
-        val qBak = shellQuote(remoteBak)
-        val qTmp = shellQuote("${remoteOrig}.appsign.tmp")
+      // 1. Write back modified binaries/configs in bounded batches (fast & deadlock-free)
+      for (chunk in distinctModified.chunked(ROOT_BATCH_SIZE)) {
+        val commands = StringBuilder()
+        commands.appendLine("set -e")
+        for (rel in chunk) {
+          val stagedFile = File(stagedRoot, rel)
+          if (!stagedFile.exists() || !stagedFile.isFile) continue
+          val remoteOrig = File(remoteRootDir, rel).absolutePath
+          val remoteBak = "${remoteOrig}${OsSignResignEngine.BACKUP_SUFFIX}"
+          val qStaged = shellQuote(stagedFile.absolutePath)
+          val qOrig = shellQuote(remoteOrig)
+          val qBak = shellQuote(remoteBak)
+          val qTmp = shellQuote("${remoteOrig}.appsign.tmp")
 
-        // Skip symlinks strictly; preserve mode, owner, and SELinux context cleanly on toybox/Android
-        commands.appendLine("if [ ! -L $qOrig ] && [ -f $qOrig ]; then")
-        if (createBackups) {
-          commands.appendLine("  if [ ! -e $qBak ] && [ ! -L $qBak ]; then cp -p $qOrig $qBak; fi")
-          backupEntries += OsBackupEntry(originalPath = remoteOrig, backupPath = remoteBak, kind = "ROOT_FILE")
+          commands.appendLine("if [ ! -L $qOrig ] && [ -f $qOrig ]; then")
+          if (createBackups) {
+            commands.appendLine("  if [ ! -e $qBak ] && [ ! -L $qBak ]; then cp -p $qOrig $qBak; fi")
+            backupEntries += OsBackupEntry(originalPath = remoteOrig, backupPath = remoteBak, kind = "ROOT_FILE")
+          }
+          commands.appendLine("  MODE=$(stat -c %a $qOrig 2>/dev/null || echo 644)")
+          commands.appendLine("  OWNER=$(stat -c %u:%g $qOrig 2>/dev/null || echo '')")
+          commands.appendLine("  cp $qStaged $qTmp")
+          commands.appendLine("  chmod \"\$MODE\" $qTmp 2>/dev/null || chmod 644 $qTmp")
+          commands.appendLine("  [ -n \"\$OWNER\" ] && chown \"\$OWNER\" $qTmp 2>/dev/null || true")
+          commands.appendLine("  chcon --reference=$qOrig $qTmp 2>/dev/null || true")
+          commands.appendLine("  mv -f $qTmp $qOrig")
+          commands.appendLine("fi")
         }
-        commands.appendLine("  MODE=$(stat -c %a $qOrig 2>/dev/null || echo 644)")
-        commands.appendLine("  OWNER=$(stat -c %u:%g $qOrig 2>/dev/null || echo '')")
-        commands.appendLine("  cp $qStaged $qTmp")
-        commands.appendLine("  chmod \"\$MODE\" $qTmp 2>/dev/null || chmod 644 $qTmp")
-        commands.appendLine("  [ -n \"\$OWNER\" ] && chown \"\$OWNER\" $qTmp 2>/dev/null || true")
-        commands.appendLine("  chcon --reference=$qOrig $qTmp 2>/dev/null || true")
-        commands.appendLine("  mv -f $qTmp $qOrig")
-        commands.appendLine("fi")
-      }
-
-      for (sRel in sidecarRelativePathsToRemove.distinct()) {
-        val remoteSidecar = File(remoteRootDir, sRel).absolutePath
-        val remoteBak = "${remoteSidecar}${OsSignResignEngine.BACKUP_SUFFIX}"
-        val qSidecar = shellQuote(remoteSidecar)
-        val qBak = shellQuote(remoteBak)
-        commands.appendLine("if [ ! -L $qSidecar ] && [ -f $qSidecar ]; then")
-        if (createBackups) {
-          commands.appendLine("  if [ ! -e $qBak ] && [ ! -L $qBak ]; then cp -p $qSidecar $qBak; fi")
-          backupEntries += OsBackupEntry(originalPath = remoteSidecar, backupPath = remoteBak, kind = "DELETED_BACKUP")
+        val res = executeRootScript(commands.toString(), timeoutSeconds = 90)
+        if (res.timedOut) {
+          throw IllegalStateException("Root write-back timed out.")
         }
-        commands.appendLine("  rm -f $qSidecar")
-        commands.appendLine("fi")
+        if (res.exitCode != 0) {
+          throw IllegalStateException("Root write-back failed: ${res.output}")
+        }
+        processedItems += chunk.size
+        onProgress(processedItems, totalItems, "Root write: ${chunk.last()}")
       }
 
-      val process = startRootScript(commands.toString())
-      val finished = process.waitFor(180, TimeUnit.SECONDS)
-      if (!finished) {
-        process.destroyForcibly()
-        throw IllegalStateException("Root write-back timed out.")
+      // 2. Backup & delete obsolete OAT / fsv_meta sidecars in bounded batches
+      for (chunk in distinctSidecars.chunked(ROOT_BATCH_SIZE)) {
+        val commands = StringBuilder()
+        commands.appendLine("set -e")
+        for (sRel in chunk) {
+          val remoteSidecar = File(remoteRootDir, sRel).absolutePath
+          val remoteBak = "${remoteSidecar}${OsSignResignEngine.BACKUP_SUFFIX}"
+          val qSidecar = shellQuote(remoteSidecar)
+          val qBak = shellQuote(remoteBak)
+          commands.appendLine("if [ ! -L $qSidecar ] && [ -f $qSidecar ]; then")
+          if (createBackups) {
+            commands.appendLine("  if [ ! -e $qBak ] && [ ! -L $qBak ]; then cp -p $qSidecar $qBak; fi")
+            backupEntries += OsBackupEntry(originalPath = remoteSidecar, backupPath = remoteBak, kind = "DELETED_BACKUP")
+          }
+          commands.appendLine("  rm -f $qSidecar")
+          commands.appendLine("fi")
+        }
+        val res = executeRootScript(commands.toString(), timeoutSeconds = 60)
+        if (res.timedOut) {
+          throw IllegalStateException("Root sidecar cleanup timed out.")
+        }
+        if (res.exitCode != 0) {
+          throw IllegalStateException("Root sidecar cleanup failed: ${res.output}")
+        }
+        processedItems += chunk.size
+        onProgress(processedItems, totalItems, "Sidecars: ${chunk.last()}")
       }
-      if (process.exitValue() != 0) {
-        val err = process.inputStream.bufferedReader().readText()
-        throw IllegalStateException("Root write-back failed: $err")
-      }
+
       if (createBackups && backupEntries.isNotEmpty()) {
         OsBackupManifest(
           sessionId = UUID.randomUUID().toString(),
@@ -378,48 +468,90 @@ object RootBridge {
       }
     }
 
-  suspend fun restoreRootBackups(manifest: OsBackupManifest): Pair<Int, List<String>> =
+  suspend fun restoreRootBackups(
+    manifest: OsBackupManifest,
+    onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+  ): Pair<Int, List<String>> =
     withContext(Dispatchers.IO) {
       val errors = mutableListOf<String>()
       var restored = 0
-      val script = buildString {
-        for (entry in manifest.entries) {
-          val qOrig = shellQuote(entry.originalPath)
-          val qBak = shellQuote(entry.backupPath)
-          val qParent = shellQuote(File(entry.originalPath).parent ?: "/")
-          appendLine("if [ ! -L $qOrig ] && [ ! -L $qBak ] && [ -f $qBak ]; then")
-          appendLine("  mkdir -p $qParent 2>/dev/null || true")
-          appendLine("  if mv -f $qBak $qOrig; then echo \"RESTORED:${entry.originalPath}\"; else echo \"ERR:Failed ${entry.originalPath}\"; fi")
-          appendLine("fi")
+      val total = manifest.entries.size
+      var processed = 0
+
+      for (chunk in manifest.entries.chunked(ROOT_BATCH_SIZE)) {
+        val script = buildString {
+          for (entry in chunk) {
+            val qOrig = shellQuote(entry.originalPath)
+            val qBak = shellQuote(entry.backupPath)
+            val qParent = shellQuote(File(entry.originalPath).parent ?: "/")
+            val qName = shellQuote(File(entry.originalPath).name)
+            appendLine("if [ ! -L $qOrig ] && [ ! -L $qBak ] && [ -f $qBak ]; then")
+            appendLine("  mkdir -p $qParent 2>/dev/null || true")
+            appendLine("  if mv -f $qBak $qOrig; then echo \"__R_OK__\"; else echo \"__R_ERR__:${'$'}(printf '%s' $qName)\"; fi")
+            appendLine("fi")
+          }
         }
-      }
-      val process = startRootScript(script)
-      process.waitFor(90, TimeUnit.SECONDS)
-      for (line in process.inputStream.bufferedReader().readLines()) {
-        if (line.startsWith("RESTORED:")) restored++
-        if (line.startsWith("ERR:")) errors += line.removePrefix("ERR:")
+        val res = executeRootScript(script, timeoutSeconds = 60) { line ->
+          if (line == "__R_OK__") restored++
+          else if (line.startsWith("__R_ERR__:")) errors += "Failed ${line.removePrefix("__R_ERR__:")}"
+        }
+        if (res.timedOut) {
+          errors += "Root restore batch timed out (${chunk.size} items)."
+        }
+        processed += chunk.size
+        onProgress(processed, total, "Restaurer ${chunk.lastOrNull()?.let { File(it.originalPath).name } ?: ""}")
       }
       restored to errors
     }
 
-  suspend fun deleteRootBackups(manifest: OsBackupManifest): Pair<Int, List<String>> =
+  suspend fun deleteRootBackups(
+    manifest: OsBackupManifest,
+    onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+  ): Pair<Int, List<String>> =
     withContext(Dispatchers.IO) {
       val errors = mutableListOf<String>()
       var deleted = 0
-      val script = buildString {
-        for (entry in manifest.entries) {
-          val qBak = shellQuote(entry.backupPath)
-          appendLine("if [ ! -L $qBak ] && [ -f $qBak ]; then")
-          appendLine("  if rm -f $qBak; then echo \"DEL:${entry.backupPath}\"; else echo \"ERR:Failed ${entry.backupPath}\"; fi")
-          appendLine("fi")
+      val total = manifest.entries.size
+      var processed = 0
+
+      for (chunk in manifest.entries.chunked(ROOT_BATCH_SIZE)) {
+        val script = buildString {
+          for (entry in chunk) {
+            val qBak = shellQuote(entry.backupPath)
+            val qName = shellQuote(File(entry.backupPath).name)
+            appendLine("if [ ! -L $qBak ] && [ -f $qBak ]; then")
+            appendLine("  if rm -f $qBak; then echo \"__D_OK__\"; else echo \"__D_ERR__:${'$'}(printf '%s' $qName)\"; fi")
+            appendLine("fi")
+          }
         }
+        val res = executeRootScript(script, timeoutSeconds = 45) { line ->
+          if (line == "__D_OK__") deleted++
+          else if (line.startsWith("__D_ERR__:")) errors += "Failed ${line.removePrefix("__D_ERR__:")}"
+        }
+        if (res.timedOut) {
+          errors += "Root backup cleanup batch timed out (${chunk.size} items)."
+        }
+        processed += chunk.size
+        onProgress(processed, total, "Suppression .appsign.bak ($processed/$total)")
       }
-      val process = startRootScript(script)
-      process.waitFor(90, TimeUnit.SECONDS)
-      for (line in process.inputStream.bufferedReader().readLines()) {
-        if (line.startsWith("DEL:")) deleted++
-        if (line.startsWith("ERR:")) errors += line.removePrefix("ERR:")
+
+      // Sweep any remaining orphaned regular *.appsign.bak in rootDirectory (never following symlinks)
+      val rootPath = manifest.rootDirectory.trim()
+      if (rootPath.isNotBlank() && errors.isEmpty()) {
+        val qRoot = shellQuote(rootPath)
+        val sweepScript =
+          """
+          if [ -d $qRoot ]; then
+            EXTRA=${'$'}(find $qRoot -mindepth 1 -type l -prune -o -type f -name '*.appsign.bak' -print 2>/dev/null | wc -l | tr -d ' ')
+            find $qRoot -mindepth 1 -type l -prune -o -type f -name '*.appsign.bak' -exec rm -f {} + 2>/dev/null || true
+            echo "__SWEEP__=${'$'}EXTRA"
+          fi
+          """.trimIndent()
+        val sweepRes = executeRootScript(sweepScript, timeoutSeconds = 45)
+        val extra = Regex("""__SWEEP__=(\d+)""").find(sweepRes.output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        deleted += extra
       }
+
       deleted to errors
     }
 

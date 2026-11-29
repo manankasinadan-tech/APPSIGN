@@ -231,8 +231,16 @@ fun OsSignProScreen(
       if (state.isRunning) {
         Spacer(Modifier.height(12.dp))
         SectionCard {
+          val progressText = buildString {
+            if (state.progressTotal > 0) append("${state.progressCurrent}/${state.progressTotal}")
+            else if (state.progressCurrent > 0) append("${state.progressCurrent}")
+            if (state.progressLabel.isNotBlank()) {
+              if (isNotEmpty()) append(" • ")
+              append(state.progressLabel)
+            }
+          }.ifBlank { "..." }
           Text(
-            text = "${state.progressCurrent}${if (state.progressTotal > 0) "/${state.progressTotal}" else ""} • ${state.progressLabel}",
+            text = progressText,
             style = MaterialTheme.typography.bodyMedium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

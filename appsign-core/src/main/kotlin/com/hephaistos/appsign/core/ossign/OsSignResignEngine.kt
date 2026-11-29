@@ -328,19 +328,25 @@ object OsSignResignEngine {
     )
   }
 
-  fun restoreFromBackups(manifest: OsBackupManifest): Pair<Int, List<String>> {
+  fun restoreFromBackups(
+    manifest: OsBackupManifest,
+    onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+  ): Pair<Int, List<String>> {
     var restored = 0
     val errors = mutableListOf<String>()
-    for (entry in manifest.entries) {
+    val total = manifest.entries.size
+    manifest.entries.forEachIndexed { idx, entry ->
       val orig = File(entry.originalPath)
       val bak = File(entry.backupPath)
       if (Files.isSymbolicLink(orig.toPath()) || Files.isSymbolicLink(bak.toPath())) {
         errors += "Skipped symlink during restore: ${orig.name}"
-        continue
+        onProgress(idx + 1, total, orig.name)
+        return@forEachIndexed
       }
       if (!bak.exists()) {
         errors += "Missing backup file: ${bak.name}"
-        continue
+        onProgress(idx + 1, total, orig.name)
+        return@forEachIndexed
       }
       runCatching {
         orig.parentFile?.mkdirs()
@@ -349,25 +355,33 @@ object OsSignResignEngine {
       }.onFailure { err ->
         errors += "Restore failed for ${orig.name}: ${err.message}"
       }
+      if ((idx + 1) % 25 == 0 || idx + 1 == total) {
+        onProgress(idx + 1, total, orig.name)
+      }
     }
     return restored to errors
   }
 
-  fun deleteBackups(manifest: OsBackupManifest): Pair<Int, List<String>> {
+  fun deleteBackups(
+    manifest: OsBackupManifest,
+    onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+  ): Pair<Int, List<String>> {
     var deleted = 0
     val errors = mutableListOf<String>()
-    for (entry in manifest.entries) {
+    val total = manifest.entries.size
+    manifest.entries.forEachIndexed { idx, entry ->
       val bak = File(entry.backupPath)
       if (Files.isSymbolicLink(bak.toPath())) {
         errors += "Skipped symlink during cleanup: ${bak.name}"
-        continue
-      }
-      if (bak.exists()) {
+      } else if (bak.exists()) {
         if (bak.delete()) {
           deleted++
         } else {
           errors += "Could not delete backup: ${bak.name}"
         }
+      }
+      if ((idx + 1) % 25 == 0 || idx + 1 == total) {
+        onProgress(idx + 1, total, bak.name)
       }
     }
     return deleted to errors
