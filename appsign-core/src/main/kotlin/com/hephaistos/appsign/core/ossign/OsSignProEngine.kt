@@ -91,7 +91,7 @@ object OsSignProEngine {
   ) {
     onLog(
       OsProLogEntry(
-        id = logCounter.getAndIncrement(),
+        id = OsProLogEntry.nextId(),
         timestamp = LocalTime.now().format(timeFmt),
         level = level,
         message = message,

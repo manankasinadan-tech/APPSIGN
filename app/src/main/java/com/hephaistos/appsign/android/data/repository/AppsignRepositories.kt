@@ -1,10 +1,12 @@
 package com.hephaistos.appsign.android.data.repository
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
 import com.example.ui.theme.ThemePreference
 import com.hephaistos.appsign.android.data.local.ManagedKeyDao
 import com.hephaistos.appsign.android.data.local.ManagedKeyEntity
@@ -16,6 +18,7 @@ import com.hephaistos.appsign.core.model.AskInspectResult
 import com.hephaistos.appsign.core.model.CreateAskOptions
 import com.hephaistos.appsign.core.model.UnlockedKeyMaterial
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -41,9 +44,24 @@ data class AppSettings(
   val rootAccessEnabled: Boolean = false,
 )
 
-private val Context.appsignDataStore by preferencesDataStore(name = "appsign_settings")
+private val dataStoreRegistry = ConcurrentHashMap<String, DataStore<Preferences>>()
+
+private fun getAppsignDataStore(context: Context): DataStore<Preferences> {
+  val appCtx = context.applicationContext
+  val targetFile = File(appCtx.filesDir, "datastore/appsign_settings.preferences_pb")
+  return dataStoreRegistry.computeIfAbsent(targetFile.absolutePath) {
+    PreferenceDataStoreFactory.create(
+      produceFile = {
+        targetFile.parentFile?.mkdirs()
+        targetFile
+      }
+    )
+  }
+}
 
 class SettingsRepository(private val context: Context) {
+  private val dataStore: DataStore<Preferences>
+    get() = getAppsignDataStore(context)
   private object Keys {
     val THEME = stringPreferencesKey("theme_preference")
     val LANGUAGE = stringPreferencesKey("language")
@@ -59,7 +77,7 @@ class SettingsRepository(private val context: Context) {
   }
 
   val settingsFlow: Flow<AppSettings> =
-    context.appsignDataStore.data.map { prefs ->
+    dataStore.data.map { prefs ->
       AppSettings(
         themePreference =
           prefs[Keys.THEME]?.let { runCatching { ThemePreference.valueOf(it) }.getOrNull() }
@@ -80,15 +98,15 @@ class SettingsRepository(private val context: Context) {
     }.catch { emit(AppSettings()) }
 
   suspend fun updateTheme(theme: ThemePreference) {
-    context.appsignDataStore.edit { it[Keys.THEME] = theme.name }
+    dataStore.edit { it[Keys.THEME] = theme.name }
   }
 
   suspend fun updateLanguage(language: AppLanguage) {
-    context.appsignDataStore.edit { it[Keys.LANGUAGE] = language.name }
+    dataStore.edit { it[Keys.LANGUAGE] = language.name }
   }
 
   suspend fun updateDefaultDirs(browseDir: String, outputDir: String) {
-    context.appsignDataStore.edit {
+    dataStore.edit {
       if (browseDir.isNotBlank()) it[Keys.BROWSE_DIR] = browseDir.trim()
       if (outputDir.isNotBlank()) it[Keys.OUTPUT_DIR] = outputDir.trim()
     }
@@ -102,7 +120,7 @@ class SettingsRepository(private val context: Context) {
     v4: Boolean,
     align: Boolean,
   ) {
-    context.appsignDataStore.edit {
+    dataStore.edit {
       it[Keys.V1] = v1
       it[Keys.V2] = v2
       it[Keys.V3] = v3
@@ -113,7 +131,7 @@ class SettingsRepository(private val context: Context) {
   }
 
   suspend fun setRootAccessEnabled(enabled: Boolean) {
-    context.appsignDataStore.edit { it[Keys.ROOT_ENABLED] = enabled }
+    dataStore.edit { it[Keys.ROOT_ENABLED] = enabled }
   }
 }
 

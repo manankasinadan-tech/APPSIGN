@@ -90,31 +90,48 @@ abstract class AppsignDatabase : RoomDatabase() {
 
   companion object {
     @Volatile private var instance: AppsignDatabase? = null
+    @Volatile private var instanceDbPath: String? = null
 
-    fun getInstance(context: Context): AppsignDatabase =
-      instance
-        ?: synchronized(this) {
-          instance
-            ?: Room.databaseBuilder(
-                context.applicationContext,
-                AppsignDatabase::class.java,
-                "appsign_local.db",
-              )
-              .addCallback(
-                object : Callback() {
-                  override fun onOpen(db: SupportSQLiteDatabase) {
-                    super.onOpen(db)
-                    runCatching {
-                      // Heal any pre-existing oversized history blobs that exceed Android's 2MB CursorWindow limit
-                      db.execSQL("UPDATE operation_history SET reportJson = '' WHERE LENGTH(reportJson) > 16384")
-                      db.execSQL("UPDATE operation_history SET detailsSummary = SUBSTR(detailsSummary, 1, 1024) WHERE LENGTH(detailsSummary) > 1024")
-                      db.execSQL("UPDATE operation_history SET fileNames = SUBSTR(fileNames, 1, 512) WHERE LENGTH(fileNames) > 512")
-                    }
+    fun getInstance(context: Context): AppsignDatabase {
+      val appCtx = context.applicationContext
+      val dbPath = appCtx.getDatabasePath("appsign_local.db").absolutePath
+      val existing = instance
+      if (existing != null && instanceDbPath == dbPath && existing.isOpen) {
+        return existing
+      }
+      return synchronized(this) {
+        val current = instance
+        if (current != null && instanceDbPath == dbPath && current.isOpen) {
+          current
+        } else {
+          if (current != null) {
+            runCatching { current.close() }
+          }
+          Room.databaseBuilder(
+              appCtx,
+              AppsignDatabase::class.java,
+              "appsign_local.db",
+            )
+            .addCallback(
+              object : Callback() {
+                override fun onOpen(db: SupportSQLiteDatabase) {
+                  super.onOpen(db)
+                  runCatching {
+                    // Heal any pre-existing oversized history blobs that exceed Android's 2MB CursorWindow limit
+                    db.execSQL("UPDATE operation_history SET reportJson = '' WHERE LENGTH(reportJson) > 16384")
+                    db.execSQL("UPDATE operation_history SET detailsSummary = SUBSTR(detailsSummary, 1, 1024) WHERE LENGTH(detailsSummary) > 1024")
+                    db.execSQL("UPDATE operation_history SET fileNames = SUBSTR(fileNames, 1, 512) WHERE LENGTH(fileNames) > 512")
                   }
                 }
-              )
-              .build()
-              .also { instance = it }
+              }
+            )
+            .build()
+            .also {
+              instance = it
+              instanceDbPath = dbPath
+            }
         }
+      }
+    }
   }
 }

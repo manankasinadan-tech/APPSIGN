@@ -443,7 +443,7 @@ class OsSignAndProCoordinator(
     if (taggedRoots.size > 1) {
       onLog(
         OsProLogEntry(
-          id = System.nanoTime(),
+          id = OsProLogEntry.nextId(),
           timestamp = LocalTime.now().format(logTimeFmt),
           level = OsProLogLevel.ANALYZE,
           message =
@@ -458,7 +458,7 @@ class OsSignAndProCoordinator(
       if (effectiveViaRoot) {
         onLog(
           OsProLogEntry(
-            id = System.nanoTime(),
+            id = OsProLogEntry.nextId(),
             timestamp = LocalTime.now().format(logTimeFmt),
             level = OsProLogLevel.INFO,
             message = "Staging Root (su global mount namespace) sur ${taggedRoots.size} racine(s)...",
@@ -470,7 +470,7 @@ class OsSignAndProCoordinator(
         remoteSidecars = stageRes.sidecarRelativePaths
         onLog(
           OsProLogEntry(
-            id = System.nanoTime(),
+            id = OsProLogEntry.nextId(),
             timestamp = LocalTime.now().format(logTimeFmt),
             level = OsProLogLevel.ANALYZE,
             message = "Staging terminé : ${stageRes.stagedCount} fichiers copiés, ${stageRes.sidecarRelativePaths.size} sidecars, $extraSymlinks symlinks ignorés.",
@@ -629,7 +629,7 @@ class OsSignAndProCoordinator(
             rawReport.updatedReferencePaths).distinct()
         onLog(
           OsProLogEntry(
-            id = System.nanoTime(),
+            id = OsProLogEntry.nextId(),
             timestamp = LocalTime.now().format(logTimeFmt),
             level = OsProLogLevel.INFO,
             message = "Application Root sur place (${partitionRootsForWriteback.size} partition(s)) : ${changedRelPaths.size} fichier(s) modifié(s), ${rawReport.removedSidecarPaths.size} sidecar(s) à supprimer...",
@@ -646,7 +646,7 @@ class OsSignAndProCoordinator(
           )
         onLog(
           OsProLogEntry(
-            id = System.nanoTime(),
+            id = OsProLogEntry.nextId(),
             timestamp = LocalTime.now().format(logTimeFmt),
             level = OsProLogLevel.OK,
             message = "Écriture Root terminée (${rootManifest?.entries?.size ?: 0} sauvegarde(s) .appsign.bak créée(s)).",

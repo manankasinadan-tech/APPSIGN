@@ -1,5 +1,6 @@
 package com.hephaistos.appsign.core.model
 
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.Serializable
 
 // --- RESIGNPRO MODELS ---
@@ -149,7 +150,12 @@ data class OsProLogEntry(
   val timestamp: String,
   val level: OsProLogLevel,
   val message: String,
-)
+) {
+  companion object {
+    private val sequence = AtomicLong(1L)
+    fun nextId(): Long = sequence.getAndIncrement()
+  }
+}
 
 @Serializable
 data class OsCoherenceCheck(

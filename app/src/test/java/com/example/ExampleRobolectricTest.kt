@@ -38,7 +38,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [36], qualifiers = "w411dp-h915dp")
 class ExampleRobolectricTest {
 
   @get:Rule val composeTestRule = createAndroidComposeRule<MainActivity>()
@@ -93,7 +93,7 @@ class ExampleRobolectricTest {
     composeTestRule.waitUntil(timeoutMillis = 10_000) {
       composeTestRule.onAllNodesWithText("ci-test-key").fetchSemanticsNodes().isNotEmpty()
     }
-    composeTestRule.onNodeWithText("ci-test-key").assertIsDisplayed()
+    composeTestRule.onNodeWithText("ci-test-key").performScrollTo().assertIsDisplayed()
 
     // Navigate to Verify and Resign tabs cleanly + toggle RESIGNPRO mode
     composeTestRule.onNodeWithTag("nav_verify").performClick()
@@ -162,9 +162,9 @@ class ExampleRobolectricTest {
       // Open RESIGNER 3-strategy popup and run strategy 1 (CREATE_WITH_IDENTITIES)
       composeTestRule.onNodeWithTag("ossign_resign_button").performScrollTo().performClick()
       composeTestRule.waitForIdle()
-      composeTestRule.onNodeWithTag("os_strategy_identities").assertIsDisplayed()
-      composeTestRule.onNodeWithTag("os_strategy_existing").assertIsDisplayed()
-      composeTestRule.onNodeWithTag("os_strategy_clone").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("os_strategy_identities").performScrollTo().assertIsDisplayed()
+      composeTestRule.onNodeWithTag("os_strategy_existing").performScrollTo().assertIsDisplayed()
+      composeTestRule.onNodeWithTag("os_strategy_clone").performScrollTo().assertIsDisplayed()
       composeTestRule.onNodeWithTag("os_strategy_confirm_button").performClick()
 
       composeTestRule.waitUntil(timeoutMillis = 20_000) {
@@ -183,7 +183,7 @@ class ExampleRobolectricTest {
       // Run Clone strategy and then click Delete .bak
       composeTestRule.onNodeWithTag("ossign_resign_button").performScrollTo().performClick()
       composeTestRule.waitForIdle()
-      composeTestRule.onNodeWithTag("os_strategy_clone").performClick()
+      composeTestRule.onNodeWithTag("os_strategy_clone").performScrollTo().performClick()
       composeTestRule.onNodeWithTag("os_strategy_confirm_button").performClick()
 
       composeTestRule.waitUntil(timeoutMillis = 20_000) {
@@ -276,7 +276,7 @@ class ExampleRobolectricTest {
       composeTestRule.onNodeWithTag("home_os_sign_pro_card").performScrollTo().performClick()
       composeTestRule.waitForIdle()
 
-      composeTestRule.onNodeWithTag("ossign_pro_live_log_card").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("ossign_pro_live_log_card").performScrollTo().assertIsDisplayed()
       composeTestRule.onNodeWithTag("ossign_pro_mode_multi").performScrollTo().performClick()
       composeTestRule.onNodeWithTag("ossign_pro_add_partition_button").performScrollTo().assertIsDisplayed()
       composeTestRule.onNodeWithTag("ossign_pro_mode_gsi").performScrollTo().performClick()
@@ -311,7 +311,7 @@ class ExampleRobolectricTest {
       // Re-run with Clone strategy then Delete .bak
       composeTestRule.onNodeWithTag("ossign_pro_resign_button").performScrollTo().performClick()
       composeTestRule.waitForIdle()
-      composeTestRule.onNodeWithTag("os_strategy_clone").performClick()
+      composeTestRule.onNodeWithTag("os_strategy_clone").performScrollTo().performClick()
       composeTestRule.onNodeWithTag("os_strategy_confirm_button").performClick()
 
       composeTestRule.waitUntil(timeoutMillis = 20_000) {

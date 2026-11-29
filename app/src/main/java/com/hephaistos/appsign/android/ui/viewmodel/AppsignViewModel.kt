@@ -1082,7 +1082,7 @@ class AppsignViewModel(
   private fun appendOsProUiLog(level: OsProLogLevel, message: String) {
     appendOsProLog(
       OsProLogEntry(
-        id = System.nanoTime(),
+        id = OsProLogEntry.nextId(),
         timestamp = LocalTime.now().format(proLogTimeFmt),
         level = level,
         message = message,
