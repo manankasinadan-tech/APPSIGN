@@ -23,16 +23,19 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Terminal
@@ -81,10 +84,12 @@ import com.hephaistos.appsign.core.model.OsCoherenceReport
 import com.hephaistos.appsign.core.model.OsDisposition
 import com.hephaistos.appsign.core.model.OsProLogEntry
 import com.hephaistos.appsign.core.model.OsProLogLevel
+import com.hephaistos.appsign.core.model.OsProSourceMode
 import com.hephaistos.appsign.core.model.OsResignKeyStrategy
 import com.hephaistos.appsign.core.model.OsSidecarKind
 import com.hephaistos.appsign.core.model.OsSignInspectionReport
 import com.hephaistos.appsign.core.model.OsSignResignReport
+import java.io.File
 
 private enum class ProLogFilter {
   ALL,
@@ -119,7 +124,10 @@ fun OsSignProScreen(
   managedKeys: List<ManagedKeyEntity>,
   defaultBrowseDir: String,
   rootEnabled: Boolean,
+  onSetSourceMode: (OsProSourceMode) -> Unit,
   onSetDirectory: (String, Boolean) -> Unit,
+  onAddPartition: (String, Boolean) -> Unit,
+  onRemovePartition: (String) -> Unit,
   onToggleGroupSelection: (String) -> Unit,
   onSelectAllCritical: () -> Unit,
   onClearLogs: () -> Unit,
@@ -140,6 +148,13 @@ fun OsSignProScreen(
 ) {
   val strings = LocalAppsignStrings.current
   var showRootExplorer by remember { mutableStateOf(false) }
+  var pendingMultiPartitionPath by remember { mutableStateOf("") }
+
+  val hasTargetConfigured =
+    when (state.sourceMode) {
+      OsProSourceMode.GSI_UNIFIED -> state.targetDirPath.isNotBlank()
+      OsProSourceMode.MULTI_PARTITION -> state.partitionPaths.isNotEmpty()
+    }
 
   Column(
     modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
@@ -158,7 +173,7 @@ fun OsSignProScreen(
       }
       Spacer(Modifier.height(12.dp))
 
-      // Target selector + Root/Standard badge + VERIFY & RESIGNER buttons
+      // Target selector + GSI / Multi-Partition switch + Root/Standard badge + VERIFY & RESIGNER
       SectionCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
           Text(
@@ -176,29 +191,152 @@ fun OsSignProScreen(
               else MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
-        Spacer(Modifier.height(10.dp))
-        OutlinedTextField(
-          value = state.targetDirPath,
-          onValueChange = { typed ->
-            val autoRoot = state.viaRoot || (rootEnabled && isProtectedOsPath(typed))
-            onSetDirectory(typed, autoRoot)
-          },
-          placeholder = { Text("/data/local/UnpackerSystem/GSI/system") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth().testTag("ossign_pro_path_input"),
+        Spacer(Modifier.height(8.dp))
+
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          FilterChip(
+            selected = state.sourceMode == OsProSourceMode.GSI_UNIFIED,
+            onClick = { onSetSourceMode(OsProSourceMode.GSI_UNIFIED) },
+            leadingIcon = { Icon(Icons.Rounded.Layers, contentDescription = null, modifier = Modifier.size(16.dp)) },
+            label = { Text(strings.osProModeGsiLabel) },
+            modifier = Modifier.testTag("ossign_pro_mode_gsi"),
+          )
+          FilterChip(
+            selected = state.sourceMode == OsProSourceMode.MULTI_PARTITION,
+            onClick = { onSetSourceMode(OsProSourceMode.MULTI_PARTITION) },
+            leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp)) },
+            label = { Text(strings.osProModeMultiLabel) },
+            modifier = Modifier.testTag("ossign_pro_mode_multi"),
+          )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+          text =
+            if (state.sourceMode == OsProSourceMode.GSI_UNIFIED) strings.osProModeGsiHint
+            else strings.osProModeMultiHint,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(10.dp))
-        OutlinedButton(
-          onClick = { showRootExplorer = true },
-          modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("ossign_pro_browse_folder_button"),
-        ) {
-          Icon(
-            if (rootEnabled) Icons.Rounded.AdminPanelSettings else Icons.Rounded.FolderOpen,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
+
+        if (state.sourceMode == OsProSourceMode.GSI_UNIFIED) {
+          OutlinedTextField(
+            value = state.targetDirPath,
+            onValueChange = { typed ->
+              val autoRoot = state.viaRoot || (rootEnabled && isProtectedOsPath(typed))
+              onSetDirectory(typed, autoRoot)
+            },
+            placeholder = { Text("/data/local/UnpackerSystem/GSI/system") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("ossign_pro_path_input"),
           )
-          Spacer(Modifier.width(8.dp))
-          Text(strings.osRootExplorerTitle)
+          Spacer(Modifier.height(10.dp))
+          OutlinedButton(
+            onClick = { showRootExplorer = true },
+            modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("ossign_pro_browse_folder_button"),
+          ) {
+            Icon(
+              if (rootEnabled) Icons.Rounded.AdminPanelSettings else Icons.Rounded.FolderOpen,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(strings.osRootExplorerTitle)
+          }
+        } else {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            OutlinedTextField(
+              value = pendingMultiPartitionPath,
+              onValueChange = { pendingMultiPartitionPath = it },
+              placeholder = { Text("/data/local/UnpackerSystem/system_ext") },
+              singleLine = true,
+              modifier = Modifier.weight(1f).testTag("ossign_pro_partition_input"),
+            )
+            OutlinedButton(
+              onClick = {
+                val clean = pendingMultiPartitionPath.trim()
+                if (clean.isNotBlank()) {
+                  val autoRoot = state.viaRoot || (rootEnabled && isProtectedOsPath(clean))
+                  onAddPartition(clean, autoRoot)
+                  pendingMultiPartitionPath = ""
+                }
+              },
+              enabled = pendingMultiPartitionPath.isNotBlank(),
+              modifier = Modifier.height(54.dp).minimumInteractiveComponentSize().testTag("ossign_pro_add_partition_typed_button"),
+            ) {
+              Icon(Icons.Rounded.Add, contentDescription = strings.osProAddPartitionBtn)
+            }
+          }
+          Spacer(Modifier.height(8.dp))
+          OutlinedButton(
+            onClick = { showRootExplorer = true },
+            modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("ossign_pro_add_partition_button"),
+          ) {
+            Icon(
+              if (rootEnabled) Icons.Rounded.AdminPanelSettings else Icons.Rounded.FolderOpen,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(strings.osProAddPartitionBtn)
+          }
+          Spacer(Modifier.height(8.dp))
+          if (state.partitionPaths.isEmpty()) {
+            Text(
+              text = strings.osProNoPartitionsHint,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          } else {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              state.partitionPaths.forEach { partPath ->
+                val partName = File(partPath).name.ifBlank { partPath }
+                Surface(
+                  color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                  shape = MaterialTheme.shapes.small,
+                  border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                    StatusPillBadge(
+                      text = partName,
+                      containerColor = MaterialTheme.colorScheme.primaryContainer,
+                      contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                      text = partPath,
+                      style = MaterialTheme.typography.labelSmall,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                      modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                      onClick = { onRemovePartition(partPath) },
+                      enabled = !state.isRunning,
+                      modifier = Modifier.minimumInteractiveComponentSize(),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = strings.osProRemovePartitionDesc,
+                        modifier = Modifier.size(18.dp),
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
 
         Spacer(Modifier.height(12.dp))
@@ -209,7 +347,7 @@ fun OsSignProScreen(
         ) {
           OutlinedButton(
             onClick = onVerify,
-            enabled = state.targetDirPath.isNotBlank() && !state.isRunning,
+            enabled = hasTargetConfigured && !state.isRunning,
             modifier = Modifier.weight(1f).height(50.dp).testTag("ossign_pro_verify_button"),
           ) {
             Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -218,7 +356,7 @@ fun OsSignProScreen(
           }
           Button(
             onClick = onOpenStrategyDialog,
-            enabled = state.targetDirPath.isNotBlank() && !state.isRunning,
+            enabled = hasTargetConfigured && !state.isRunning,
             modifier = Modifier.weight(1f).height(50.dp).testTag("ossign_pro_resign_button"),
           ) {
             Icon(Icons.Rounded.EditNote, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -361,12 +499,22 @@ fun OsSignProScreen(
   }
 
   if (showRootExplorer) {
+    val startExplore =
+      if (state.sourceMode == OsProSourceMode.MULTI_PARTITION) {
+        state.partitionPaths.lastOrNull() ?: state.targetDirPath.ifBlank { defaultBrowseDir }
+      } else {
+        state.targetDirPath.ifBlank { defaultBrowseDir }
+      }
     RootFolderExplorerDialog(
-      initialDir = state.targetDirPath.ifBlank { defaultBrowseDir },
+      initialDir = startExplore,
       rootEnabled = rootEnabled,
       onOpenSettings = onOpenSettings,
       onSelectFolder = { selectedPath, usedRoot ->
-        onSetDirectory(selectedPath, usedRoot)
+        if (state.sourceMode == OsProSourceMode.MULTI_PARTITION) {
+          onAddPartition(selectedPath, usedRoot)
+        } else {
+          onSetDirectory(selectedPath, usedRoot)
+        }
         showRootExplorer = false
       },
       onDismiss = { showRootExplorer = false },
@@ -609,6 +757,15 @@ private fun OsProInspectionDashboard(
       )
     }
 
+    if (report.partitionRoots.size > 1) {
+      Spacer(Modifier.height(10.dp))
+      Text(
+        text = "${strings.osProPartitionsFoundLabel}: ${report.partitionRoots.joinToString(", ") { File(it).name.ifBlank { it } }}",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.primary,
+      )
+    }
+
     if (report.coherenceHints.isNotEmpty()) {
       Spacer(Modifier.height(10.dp))
       HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -701,6 +858,20 @@ private fun OsProInspectionDashboard(
           checked = included,
           onCheckedChange = { onToggleGroupSelection(grp.groupId) },
           modifier = Modifier.testTag("ossign_pro_group_toggle_${grp.groupId}"),
+        )
+      }
+      if (grp.partitions.isNotEmpty()) {
+        Text(
+          text = "Partitions: ${grp.partitions.joinToString(" · ")}",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.secondary,
+        )
+      }
+      if (grp.trustEdges.isNotEmpty()) {
+        Text(
+          text = "${strings.osProTrustLinksLabel}: ${grp.trustEdges.joinToString(" • ")}",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.primary,
         )
       }
       if (grp.sharedUserIds.isNotEmpty()) {

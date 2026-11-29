@@ -30,6 +30,7 @@ import com.hephaistos.appsign.core.model.IdentityInput
 import com.hephaistos.appsign.core.model.OsDisposition
 import com.hephaistos.appsign.core.model.OsProLogEntry
 import com.hephaistos.appsign.core.model.OsProLogLevel
+import com.hephaistos.appsign.core.model.OsProSourceMode
 import com.hephaistos.appsign.core.model.OsResignKeyStrategy
 import com.hephaistos.appsign.core.model.ResignProResult
 import com.hephaistos.appsign.core.model.SigningOptions
@@ -981,11 +982,61 @@ class AppsignViewModel(
 
   // --- OS SIGN PRO FLOW ---
 
+  fun setOsProSourceMode(mode: OsProSourceMode) {
+    val cur = _osSignProState.value
+    if (cur.sourceMode == mode) return
+    val seededPartitions =
+      if (mode == OsProSourceMode.MULTI_PARTITION && cur.partitionPaths.isEmpty() && cur.targetDirPath.isNotBlank()) {
+        listOf(cur.targetDirPath.trim())
+      } else {
+        cur.partitionPaths
+      }
+    _osSignProState.value =
+      cur.copy(
+        sourceMode = mode,
+        partitionPaths = seededPartitions,
+        inspectionReport = null,
+        selectedGroupIds = emptySet(),
+        resignReport = null,
+        errorMessage = null,
+        statusMessage = null,
+      )
+  }
+
   fun setOsProTargetDirectory(path: String, viaRoot: Boolean) {
     _osSignProState.value =
       _osSignProState.value.copy(
         targetDirPath = path.trim(),
         viaRoot = viaRoot,
+        inspectionReport = null,
+        selectedGroupIds = emptySet(),
+        resignReport = null,
+        errorMessage = null,
+        statusMessage = null,
+      )
+  }
+
+  fun addOsProPartition(path: String, viaRoot: Boolean) {
+    val clean = path.trim().trimEnd('/').ifBlank { return }
+    val cur = _osSignProState.value
+    if (clean in cur.partitionPaths) return
+    _osSignProState.value =
+      cur.copy(
+        partitionPaths = cur.partitionPaths + clean,
+        viaRoot = cur.viaRoot || viaRoot,
+        inspectionReport = null,
+        selectedGroupIds = emptySet(),
+        resignReport = null,
+        errorMessage = null,
+        statusMessage = null,
+      )
+  }
+
+  fun removeOsProPartition(path: String) {
+    val cur = _osSignProState.value
+    _osSignProState.value =
+      cur.copy(
+        partitionPaths = cur.partitionPaths.filterNot { it == path },
         inspectionReport = null,
         selectedGroupIds = emptySet(),
         resignReport = null,
@@ -1039,13 +1090,22 @@ class AppsignViewModel(
     )
   }
 
+  private fun hasOsProTarget(state: OsSignProUiState): Boolean =
+    when (state.sourceMode) {
+      OsProSourceMode.GSI_UNIFIED -> state.targetDirPath.isNotBlank()
+      OsProSourceMode.MULTI_PARTITION -> state.partitionPaths.isNotEmpty() || state.targetDirPath.isNotBlank()
+    }
+
   fun runOsProVerify() {
     val cur = _osSignProState.value
-    if (cur.targetDirPath.isBlank() || cur.isRunning) return
+    if (!hasOsProTarget(cur) || cur.isRunning) return
     viewModelScope.launch {
       _osSignProState.value =
         cur.copy(
           isRunning = true,
+          progressCurrent = 0,
+          progressTotal = 0,
+          progressLabel = "",
           logs = emptyList(),
           errorMessage = null,
           statusMessage = null,
@@ -1054,7 +1114,9 @@ class AppsignViewModel(
       var resolvedViaRoot = cur.viaRoot
       runCatching {
         coordinator.runOsProVerify(
+          sourceMode = cur.sourceMode,
           targetDirPath = cur.targetDirPath,
+          partitionPaths = cur.partitionPaths,
           viaRoot = cur.viaRoot,
           onResolvedRootMode = { usedRoot ->
             resolvedViaRoot = usedRoot
@@ -1077,6 +1139,8 @@ class AppsignViewModel(
             viaRoot = resolvedViaRoot,
             inspectionReport = report,
             selectedGroupIds = defaultSelected,
+            progressCurrent = 0,
+            progressTotal = 0,
             progressLabel = "",
           )
       }.onFailure { err ->
@@ -1086,6 +1150,8 @@ class AppsignViewModel(
           _osSignProState.value.copy(
             isRunning = false,
             errorMessage = msg,
+            progressCurrent = 0,
+            progressTotal = 0,
             progressLabel = "",
           )
       }
@@ -1101,12 +1167,15 @@ class AppsignViewModel(
     createBackups: Boolean,
   ) {
     val cur = _osSignProState.value
-    if (cur.targetDirPath.isBlank() || cur.isRunning) return
+    if (!hasOsProTarget(cur) || cur.isRunning) return
     viewModelScope.launch {
       _osSignProState.value =
         cur.copy(
           showStrategyDialog = false,
           isRunning = true,
+          progressCurrent = 0,
+          progressTotal = 0,
+          progressLabel = "",
           createBackups = createBackups,
           errorMessage = null,
           statusMessage = null,
@@ -1114,7 +1183,9 @@ class AppsignViewModel(
       var resolvedViaRoot = cur.viaRoot
       runCatching {
         coordinator.runOsProResign(
+          sourceMode = cur.sourceMode,
           targetDirPath = cur.targetDirPath,
+          partitionPaths = cur.partitionPaths,
           viaRoot = cur.viaRoot,
           existingInspection = cur.inspectionReport,
           selectedGroupIds = cur.selectedGroupIds,
@@ -1143,6 +1214,8 @@ class AppsignViewModel(
             activeBackupManifest = updatedManifest,
             activeBackupViaRoot = if (report.backupManifest != null) resolvedViaRoot else _osSignProState.value.activeBackupViaRoot,
             archivedKeyPaths = report.generatedAskPaths,
+            progressCurrent = 0,
+            progressTotal = 0,
             progressLabel = "",
             statusMessage =
               "PRO: ${report.totalSucceeded}/${report.totalResigned} resignés • ${report.removedSidecarPaths.size} sidecars nettoyés",
@@ -1154,6 +1227,8 @@ class AppsignViewModel(
           _osSignProState.value.copy(
             isRunning = false,
             errorMessage = msg,
+            progressCurrent = 0,
+            progressTotal = 0,
             progressLabel = "",
           )
       }

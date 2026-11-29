@@ -51,15 +51,21 @@ object ApkSignerEngine {
 
     return try {
       outputApk.parentFile?.mkdirs()
+      val inputProfile = PureJvmZipAligner.inspectZipProfile(inputApk)
       val effectiveInput: File
       val aligned: Boolean
       if (options.alignBeforeSign) {
-        val tempParent = outputApk.parentFile?.takeIf { it.exists() && it.canWrite() }
-        tempAlignedFile = File.createTempFile("appsign_aligned_", ".apk", tempParent)
-        aligned = PureJvmZipAligner.align(inputApk, tempAlignedFile)
-        effectiveInput = tempAlignedFile
+        if (inputProfile.validZip && inputProfile.allStoredAligned) {
+          aligned = true
+          effectiveInput = inputApk
+        } else {
+          val tempParent = outputApk.parentFile?.takeIf { it.exists() && it.canWrite() }
+          tempAlignedFile = File.createTempFile("appsign_aligned_", ".apk", tempParent)
+          aligned = PureJvmZipAligner.align(inputApk, tempAlignedFile, inputProfile.requiredSoAlignment)
+          effectiveInput = if (aligned) tempAlignedFile else inputApk
+        }
       } else {
-        aligned = PureJvmZipAligner.isAligned(inputApk)
+        aligned = inputProfile.allStoredAligned
         effectiveInput = inputApk
       }
 
@@ -139,21 +145,28 @@ object ApkSignerEngine {
         if (options.enableV4) add(SignatureSchemeVersion.V4)
       }
 
-      // Mandatory automatic post-sign verification
+      // Mandatory automatic post-sign verification + ZIP/alignment parity check
       val postReport = ApkVerifierEngine.verify(outputApk, v4OutputFile, usedMinSdk)
+      val (zipParityOk, zipParityErr) = PureJvmZipAligner.verifyZipParity(inputApk, outputApk)
       val durationMs = (System.nanoTime() - startNs) / 1_000_000L
+      val finalSuccess = postReport.verified && zipParityOk
+      val combinedError =
+        buildList {
+          if (!postReport.verified) addAll(postReport.errors)
+          if (!zipParityOk && zipParityErr != null) add(zipParityErr)
+        }.joinToString("; ").ifBlank { null }
 
       ApkResignResult(
         sourcePath = inputApk.absolutePath,
         outputPath = outputApk.absolutePath,
         v4IdsigOutputPath = v4OutputFile?.absolutePath,
-        success = postReport.verified,
-        zipAligned = aligned,
+        success = finalSuccess,
+        zipAligned = aligned && zipParityOk,
         appliedSchemes = appliedSchemes,
         keyAlias = signers.joinToString(", ") { it.alias },
         keyFingerprintSha256 = certFingerprint,
         postVerifyReport = postReport,
-        errorMessage = if (postReport.verified) null else postReport.errors.joinToString("; "),
+        errorMessage = combinedError,
         durationMs = durationMs,
       )
     } catch (e: Exception) {

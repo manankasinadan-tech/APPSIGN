@@ -9,11 +9,15 @@ data class BinaryManifestMetadata(
   val packageName: String? = null,
   val sharedUserId: String? = null,
   val coreApp: Boolean = false,
+  val declaredSignaturePermissions: List<String> = emptyList(),
+  val requestedPermissions: List<String> = emptyList(),
+  val overlayTargetPackage: String? = null,
 )
 
 /**
- * Pure-JVM binary AndroidManifest.xml (AXML) parser for extracting manifest attributes
- * (`package`, `android:sharedUserId`, `coreApp`) without Android framework dependencies.
+ * Pure-JVM binary AndroidManifest.xml (AXML) parser for extracting manifest trust-graph attributes
+ * (`package`, `android:sharedUserId`, `coreApp`, signature-level `<permission>`, `<uses-permission>`,
+ * and `<overlay android:targetPackage>`) without Android framework dependencies.
  */
 object BinaryManifestInspector {
 
@@ -22,6 +26,8 @@ object BinaryManifestInspector {
   private const val RES_XML_START_ELEMENT_TYPE = 0x0102
   private const val UTF8_FLAG = 1 shl 8
   private const val TYPE_STRING = 0x03
+  private const val TYPE_INT_DEC = 0x10
+  private const val TYPE_INT_HEX = 0x11
   private const val TYPE_INT_BOOLEAN = 0x12
 
   fun inspectApkManifest(apkFile: File): BinaryManifestMetadata {
@@ -44,6 +50,13 @@ object BinaryManifestInspector {
     var pos = rootHeaderSize.coerceAtLeast(8)
     var strings: List<String> = emptyList()
 
+    var pkg: String? = null
+    var sharedUid: String? = null
+    var isCoreApp = false
+    var overlayTarget: String? = null
+    val declaredSigPerms = linkedSetOf<String>()
+    val requestedPerms = linkedSetOf<String>()
+
     while (pos + 8 <= bytes.size) {
       val chunkType = buf.getShort(pos).toInt() and 0xFFFF
       val chunkHeaderSize = buf.getShort(pos + 2).toInt() and 0xFFFF
@@ -58,58 +71,127 @@ object BinaryManifestInspector {
           if (pos + 36 <= pos + chunkSize) {
             val nameIdx = buf.getInt(pos + 20)
             val elemName = strings.getOrNull(nameIdx)
-            if (elemName == "manifest") {
-              val attrStart = buf.getShort(pos + 24).toInt() and 0xFFFF
-              val attrSize = buf.getShort(pos + 26).toInt() and 0xFFFF
-              val attrCount = buf.getShort(pos + 28).toInt() and 0xFFFF
-              val attrsBase = pos + 16 + attrStart // body starts after 16-byte ResXMLTree_node header
+            val attrStart = buf.getShort(pos + 24).toInt() and 0xFFFF
+            val attrSize = buf.getShort(pos + 26).toInt() and 0xFFFF
+            val attrCount = buf.getShort(pos + 28).toInt() and 0xFFFF
+            val attrsBase = pos + 16 + attrStart
 
-              var pkg: String? = null
-              var sharedUid: String? = null
-              var isCoreApp = false
+            if (attrSize >= 20) {
+              when (elemName) {
+                "manifest" -> {
+                  for (i in 0 until attrCount) {
+                    val aOff = attrsBase + i * attrSize
+                    if (aOff + 20 > pos + chunkSize) break
+                    val attrName = strings.getOrNull(buf.getInt(aOff + 4)) ?: continue
+                    val rawValueIdx = buf.getInt(aOff + 8)
+                    val valueType = buf.get(aOff + 15).toInt() and 0xFF
+                    val valueData = buf.getInt(aOff + 16)
+                    val strVal = resolveStringAttr(strings, rawValueIdx, valueType, valueData)
 
-              if (attrSize >= 20) {
-                for (i in 0 until attrCount) {
-                  val aOff = attrsBase + i * attrSize
-                  if (aOff + 20 > pos + chunkSize) break
-                  val attrNameIdx = buf.getInt(aOff + 4)
-                  val rawValueIdx = buf.getInt(aOff + 8)
-                  val valueType = buf.get(aOff + 15).toInt() and 0xFF
-                  val valueData = buf.getInt(aOff + 16)
-                  val attrName = strings.getOrNull(attrNameIdx) ?: continue
-
-                  val strVal =
-                    when {
-                      rawValueIdx in strings.indices -> strings[rawValueIdx]
-                      valueType == TYPE_STRING && valueData in strings.indices -> strings[valueData]
-                      else -> null
+                    when (attrName) {
+                      "package" -> if (!strVal.isNullOrBlank()) pkg = strVal
+                      "sharedUserId" -> if (!strVal.isNullOrBlank()) sharedUid = strVal
+                      "coreApp" -> {
+                        isCoreApp =
+                          when {
+                            valueType == TYPE_INT_BOOLEAN -> valueData != 0
+                            strVal != null -> strVal.equals("true", ignoreCase = true)
+                            else -> false
+                          }
+                      }
                     }
-                  when (attrName) {
-                    "package" -> if (!strVal.isNullOrBlank()) pkg = strVal
-                    "sharedUserId" -> if (!strVal.isNullOrBlank()) sharedUid = strVal
-                    "coreApp" -> {
-                      isCoreApp =
-                        when {
-                          valueType == TYPE_INT_BOOLEAN -> valueData != 0
-                          strVal != null -> strVal.equals("true", ignoreCase = true)
-                          else -> false
-                        }
+                  }
+                }
+                "permission" -> {
+                  var permName: String? = null
+                  var isSignatureLevel = false
+                  for (i in 0 until attrCount) {
+                    val aOff = attrsBase + i * attrSize
+                    if (aOff + 20 > pos + chunkSize) break
+                    val attrName = strings.getOrNull(buf.getInt(aOff + 4)) ?: continue
+                    val rawValueIdx = buf.getInt(aOff + 8)
+                    val valueType = buf.get(aOff + 15).toInt() and 0xFF
+                    val valueData = buf.getInt(aOff + 16)
+                    val strVal = resolveStringAttr(strings, rawValueIdx, valueType, valueData)
+
+                    when (attrName) {
+                      "name" -> if (!strVal.isNullOrBlank()) permName = strVal
+                      "protectionLevel" -> {
+                        isSignatureLevel =
+                          when {
+                            valueType == TYPE_INT_DEC || valueType == TYPE_INT_HEX -> {
+                              val base = valueData and 0x0F
+                              base == 2 || base == 3
+                            }
+                            strVal != null -> strVal.contains("signature", ignoreCase = true)
+                            else -> false
+                          }
+                      }
+                    }
+                  }
+                  if (!permName.isNullOrBlank() && isSignatureLevel) {
+                    declaredSigPerms += permName
+                  }
+                }
+                "uses-permission", "uses-permission-sdk-23" -> {
+                  for (i in 0 until attrCount) {
+                    val aOff = attrsBase + i * attrSize
+                    if (aOff + 20 > pos + chunkSize) break
+                    val attrName = strings.getOrNull(buf.getInt(aOff + 4)) ?: continue
+                    if (attrName != "name") continue
+                    val rawValueIdx = buf.getInt(aOff + 8)
+                    val valueType = buf.get(aOff + 15).toInt() and 0xFF
+                    val valueData = buf.getInt(aOff + 16)
+                    val strVal = resolveStringAttr(strings, rawValueIdx, valueType, valueData)
+                    if (!strVal.isNullOrBlank()) {
+                      requestedPerms += strVal
+                    }
+                  }
+                }
+                "overlay" -> {
+                  for (i in 0 until attrCount) {
+                    val aOff = attrsBase + i * attrSize
+                    if (aOff + 20 > pos + chunkSize) break
+                    val attrName = strings.getOrNull(buf.getInt(aOff + 4)) ?: continue
+                    if (attrName != "targetPackage") continue
+                    val rawValueIdx = buf.getInt(aOff + 8)
+                    val valueType = buf.get(aOff + 15).toInt() and 0xFF
+                    val valueData = buf.getInt(aOff + 16)
+                    val strVal = resolveStringAttr(strings, rawValueIdx, valueType, valueData)
+                    if (!strVal.isNullOrBlank()) {
+                      overlayTarget = strVal
                     }
                   }
                 }
               }
-              return BinaryManifestMetadata(
-                packageName = pkg,
-                sharedUserId = sharedUid,
-                coreApp = isCoreApp,
-              )
             }
           }
         }
       }
       pos += chunkSize
     }
-    return BinaryManifestMetadata()
+
+    return BinaryManifestMetadata(
+      packageName = pkg,
+      sharedUserId = sharedUid,
+      coreApp = isCoreApp,
+      declaredSignaturePermissions = declaredSigPerms.toList(),
+      requestedPermissions = requestedPerms.toList(),
+      overlayTargetPackage = overlayTarget,
+    )
+  }
+
+  private fun resolveStringAttr(
+    strings: List<String>,
+    rawValueIdx: Int,
+    valueType: Int,
+    valueData: Int,
+  ): String? {
+    return when {
+      rawValueIdx in strings.indices -> strings[rawValueIdx]
+      valueType == TYPE_STRING && valueData in strings.indices -> strings[valueData]
+      else -> null
+    }
   }
 
   private fun parseStringPool(
@@ -147,7 +229,6 @@ object BinaryManifestInspector {
 
   private fun readUtf8String(bytes: ByteArray, offset: Int, limit: Int): String {
     var p = offset
-    // skip UTF-16 character length
     if (p < limit && (bytes[p].toInt() and 0x80) != 0) p += 2 else p += 1
     if (p >= limit) return ""
     val byteLen: Int

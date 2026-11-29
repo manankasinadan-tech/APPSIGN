@@ -312,63 +312,136 @@ object RootBridge {
       destFile
     }
 
-  suspend fun stageDirectoryTreeViaRoot(remoteDir: String, stagingRoot: File): RootStageResult =
+  private val knownPartitionNames =
+    setOf("system", "system_ext", "product", "vendor", "odm", "vendor_dlkm", "odm_dlkm")
+
+  suspend fun discoverGsiPartitionsViaRoot(selectedDir: String): List<Pair<String, String>> =
     withContext(Dispatchers.IO) {
-      if (stagingRoot.exists()) stagingRoot.deleteRecursively()
-      stagingRoot.mkdirs()
-      val cleanRemote = remoteDir.trim().trimEnd('/').ifBlank { "/" }
-      val qSrc = shellQuote(cleanRemote)
-      val qDst = shellQuote(stagingRoot.absolutePath)
-      val appUid = android.os.Process.myUid()
-      // Strictly never follow symlinks inside traversal (-type l -prune); chown staging tree to app UID so in-place signing works cleanly
+      val clean = selectedDir.trim().trimEnd('/').ifBlank { "/" }
+      val file = File(clean)
+      val baseName = file.name.lowercase()
+      val parentPath = file.parent?.trimEnd('/') ?: "/"
+      if (baseName !in knownPartitionNames || parentPath.isBlank() || parentPath == clean) {
+        return@withContext listOf((file.name.ifBlank { "root" }) to clean)
+      }
+      val qParent = shellQuote(parentPath)
       val script =
         """
-        SRC=$qSrc
-        DST=$qDst
-        APP_UID=$appUid
-        [ -d "${'$'}SRC" ] || { echo "__ERR__:Directory not found under root: ${'$'}SRC"; exit 1; }
-        cd "${'$'}SRC" || { echo "__ERR__:Cannot enter directory: ${'$'}SRC"; exit 1; }
-        SYM_CNT=${'$'}(find . -mindepth 1 -type l -prune 2>/dev/null | wc -l | tr -d ' ')
-        find . -mindepth 1 -type l -prune -o -type f ! -name '*.appsign.bak' ! -name '*.bak' \( -name '*.apk' -o -name '*.apex' -o -name '*.capex' -o -name '*.jar' -o -name '*.idsig' -o -name '*.xml' -o -name '*.pem' -o -name '*.crt' -o -name '*.cer' -o -name '*.der' -o -name '*.avbpubkey' -o -name '*.pubkey' -o -name '*.conf' -o -name '*.cfg' -o -name '*.json' -o -name '*.txt' -o -name '*.prop' -o -name '*.rc' -o -name '*.policy' -o -name '*.info' \) -print | while IFS= read -r f; do
-          rel="${'$'}{f#./}"
-          dir_rel="${'$'}(dirname "${'$'}rel")"
-          mkdir -p "${'$'}DST/${'$'}dir_rel"
-          cp -f "${'$'}f" "${'$'}DST/${'$'}rel"
+        PARENT=$qParent
+        [ -d "${'$'}PARENT" ] || exit 0
+        for item in "${'$'}PARENT"/*; do
+          [ ! -L "${'$'}item" ] && [ -d "${'$'}item" ] || continue
+          name=${'$'}{item##*/}
+          case "${'$'}name" in
+            system|system_ext|product|vendor|odm|vendor_dlkm|odm_dlkm)
+              echo "PART|${'$'}name|${'$'}item"
+              ;;
+          esac
         done
-        find . -mindepth 1 -type l -prune -o -type f \( -name '*.odex' -o -name '*.vdex' -o -name '*.art' -o -name '*.fsv_meta' \) -print | while IFS= read -r sf; do
-          echo "__SIDECAR__:${'$'}{sf#./}"
-        done
-        chown -R "${'$'}APP_UID" "${'$'}DST" 2>/dev/null || true
-        chmod -R u+rwX,go+rX "${'$'}DST" 2>/dev/null || true
-        STAGED_REAL=${'$'}(find "${'$'}DST" -type f 2>/dev/null | wc -l | tr -d ' ')
-        echo "SYMLINKS=${'$'}SYM_CNT"
-        echo "STAGED=${'$'}STAGED_REAL"
         """.trimIndent()
-      val res = executeRootScript(script, timeoutSeconds = 240)
-      if (res.timedOut) {
-        throw IllegalStateException("Root staging timed out for $cleanRemote")
+      val res = executeRootScript(script, timeoutSeconds = 10)
+      val found =
+        if (!res.timedOut && res.exitCode == 0) {
+          res.output
+            .lineSequence()
+            .filter { it.startsWith("PART|") }
+            .mapNotNull { line ->
+              val parts = line.split("|", limit = 3)
+              if (parts.size == 3 && parts[1].isNotBlank() && parts[2].isNotBlank()) {
+                parts[1] to parts[2]
+              } else {
+                null
+              }
+            }
+            .sortedBy { it.first.lowercase() }
+            .toList()
+        } else {
+          emptyList()
+        }
+      if (found.size > 1) found else listOf((file.name.ifBlank { "root" }) to clean)
+    }
+
+  suspend fun stageDirectoryTreeViaRoot(remoteDir: String, stagingRoot: File): RootStageResult =
+    stageMultiRootsViaRoot(
+      roots = listOf((File(remoteDir).name.ifBlank { "root" }) to remoteDir),
+      stagingRoot = stagingRoot,
+    )
+
+  suspend fun stageMultiRootsViaRoot(
+    roots: List<Pair<String, String>>,
+    stagingRoot: File,
+  ): RootStageResult =
+    withContext(Dispatchers.IO) {
+      if (roots.isEmpty()) {
+        throw IllegalArgumentException("No remote partition root specified.")
       }
-      val output = res.output
-      val errLine = output.lineSequence().firstOrNull { it.startsWith("__ERR__:") }
-      if (errLine != null) {
-        throw IllegalStateException(errLine.removePrefix("__ERR__:"))
-      }
-      if (res.exitCode != 0) {
-        throw IllegalStateException("Root staging failed: $output")
-      }
-      val stagedCount = Regex("""STAGED=(\d+)""").find(output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-      val symsIgnored = Regex("""SYMLINKS=(\d+)""").find(output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-      val sidecars =
+      if (stagingRoot.exists()) stagingRoot.deleteRecursively()
+      stagingRoot.mkdirs()
+
+      val multiRoot = roots.size > 1
+      val appUid = android.os.Process.myUid()
+      var totalStaged = 0
+      var totalSymlinks = 0
+      val allSidecars = mutableListOf<String>()
+
+      for ((tag, remoteDir) in roots) {
+        val cleanRemote = remoteDir.trim().trimEnd('/').ifBlank { "/" }
+        val targetStageDir = if (multiRoot) File(stagingRoot, tag).apply { mkdirs() } else stagingRoot
+        val prefix = if (multiRoot) "$tag/" else ""
+        val qSrc = shellQuote(cleanRemote)
+        val qDst = shellQuote(targetStageDir.absolutePath)
+
+        // Strictly never follow symlinks inside traversal (-type l -prune)
+        val script =
+          """
+          SRC=$qSrc
+          DST=$qDst
+          APP_UID=$appUid
+          [ -d "${'$'}SRC" ] || { echo "__ERR__:Directory not found under root: ${'$'}SRC"; exit 1; }
+          cd "${'$'}SRC" || { echo "__ERR__:Cannot enter directory: ${'$'}SRC"; exit 1; }
+          SYM_CNT=${'$'}(find . -mindepth 1 -type l -prune 2>/dev/null | wc -l | tr -d ' ')
+          find . -mindepth 1 -type l -prune -o -type f ! -name '*.appsign.bak' ! -name '*.bak' \( -name '*.apk' -o -name '*.apex' -o -name '*.capex' -o -name '*.jar' -o -name '*.idsig' -o -name '*.xml' -o -name '*.pem' -o -name '*.crt' -o -name '*.cer' -o -name '*.der' -o -name '*.avbpubkey' -o -name '*.pubkey' -o -name '*.conf' -o -name '*.cfg' -o -name '*.json' -o -name '*.txt' -o -name '*.prop' -o -name '*.rc' -o -name '*.policy' -o -name '*.info' -o -name 'otacerts.zip' \) -print | while IFS= read -r f; do
+            rel="${'$'}{f#./}"
+            dir_rel="${'$'}(dirname "${'$'}rel")"
+            mkdir -p "${'$'}DST/${'$'}dir_rel"
+            cp -f "${'$'}f" "${'$'}DST/${'$'}rel"
+          done
+          find . -mindepth 1 -type l -prune -o -type f \( -name '*.odex' -o -name '*.vdex' -o -name '*.art' -o -name '*.fsv_meta' \) -print | while IFS= read -r sf; do
+            echo "__SIDECAR__:${'$'}{sf#./}"
+          done
+          chown -R "${'$'}APP_UID" "${'$'}DST" 2>/dev/null || true
+          chmod -R u+rwX,go+rX "${'$'}DST" 2>/dev/null || true
+          STAGED_REAL=${'$'}(find "${'$'}DST" -type f 2>/dev/null | wc -l | tr -d ' ')
+          echo "SYMLINKS=${'$'}SYM_CNT"
+          echo "STAGED=${'$'}STAGED_REAL"
+          """.trimIndent()
+
+        val res = executeRootScript(script, timeoutSeconds = 240)
+        if (res.timedOut) {
+          throw IllegalStateException("Root staging timed out for $cleanRemote")
+        }
+        val output = res.output
+        val errLine = output.lineSequence().firstOrNull { it.startsWith("__ERR__:") }
+        if (errLine != null) {
+          throw IllegalStateException(errLine.removePrefix("__ERR__:"))
+        }
+        if (res.exitCode != 0) {
+          throw IllegalStateException("Root staging failed for $cleanRemote: $output")
+        }
+        totalStaged += Regex("""STAGED=(\d+)""").find(output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        totalSymlinks += Regex("""SYMLINKS=(\d+)""").find(output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         output
           .lineSequence()
           .filter { it.startsWith("__SIDECAR__:") }
           .map { it.removePrefix("__SIDECAR__:").trim() }
           .filter { it.isNotBlank() }
-          .toList()
+          .forEach { rel -> allSidecars += "$prefix$rel" }
+      }
+
       RootStageResult(
-        stagedCount = stagedCount,
-        symlinksIgnoredCount = symsIgnored,
-        sidecarRelativePaths = sidecars,
+        stagedCount = totalStaged,
+        symlinksIgnoredCount = totalSymlinks,
+        sidecarRelativePaths = allSidecars,
       )
     }
 
@@ -380,10 +453,43 @@ object RootBridge {
     sidecarRelativePathsToRemove: List<String> = emptyList(),
     onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
   ): OsBackupManifest? =
+    applyStagedRootsInPlaceViaRoot(
+      stagedRoot = stagedRoot,
+      partitionRoots = listOf((remoteRootDir.name.ifBlank { "root" }) to remoteRootDir.absolutePath),
+      relativePaths = relativePaths,
+      createBackups = createBackups,
+      sidecarRelativePathsToRemove = sidecarRelativePathsToRemove,
+      onProgress = onProgress,
+    )
+
+  suspend fun applyStagedRootsInPlaceViaRoot(
+    stagedRoot: File,
+    partitionRoots: List<Pair<String, String>>,
+    relativePaths: List<String>,
+    createBackups: Boolean,
+    sidecarRelativePathsToRemove: List<String> = emptyList(),
+    onProgress: (done: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+  ): OsBackupManifest? =
     withContext(Dispatchers.IO) {
+      if (partitionRoots.isEmpty()) return@withContext null
       val distinctModified = relativePaths.distinct()
       val distinctSidecars = sidecarRelativePathsToRemove.distinct()
       if (distinctModified.isEmpty() && distinctSidecars.isEmpty()) return@withContext null
+
+      val multiRoot = partitionRoots.size > 1
+      val rootByTag = partitionRoots.toMap()
+
+      fun resolveRemotePath(rel: String): String {
+        if (multiRoot) {
+          val tag = rel.substringBefore('/', "")
+          val subRel = rel.substringAfter('/', "")
+          val remoteBase = rootByTag[tag]
+          if (remoteBase != null && subRel.isNotBlank()) {
+            return File(remoteBase, subRel).absolutePath
+          }
+        }
+        return File(partitionRoots.first().second, rel).absolutePath
+      }
 
       val backupEntries = mutableListOf<OsBackupEntry>()
       val totalItems = distinctModified.size + distinctSidecars.size
@@ -396,7 +502,7 @@ object RootBridge {
         for (rel in chunk) {
           val stagedFile = File(stagedRoot, rel)
           if (!stagedFile.exists() || !stagedFile.isFile) continue
-          val remoteOrig = File(remoteRootDir, rel).absolutePath
+          val remoteOrig = resolveRemotePath(rel)
           val remoteBak = "${remoteOrig}${OsSignResignEngine.BACKUP_SUFFIX}"
           val qStaged = shellQuote(stagedFile.absolutePath)
           val qOrig = shellQuote(remoteOrig)
@@ -433,7 +539,7 @@ object RootBridge {
         val commands = StringBuilder()
         commands.appendLine("set -e")
         for (sRel in chunk) {
-          val remoteSidecar = File(remoteRootDir, sRel).absolutePath
+          val remoteSidecar = resolveRemotePath(sRel)
           val remoteBak = "${remoteSidecar}${OsSignResignEngine.BACKUP_SUFFIX}"
           val qSidecar = shellQuote(remoteSidecar)
           val qBak = shellQuote(remoteBak)
@@ -459,9 +565,10 @@ object RootBridge {
       if (createBackups && backupEntries.isNotEmpty()) {
         OsBackupManifest(
           sessionId = UUID.randomUUID().toString(),
-          rootDirectory = remoteRootDir.absolutePath,
+          rootDirectory = partitionRoots.joinToString(" + ") { it.second },
           createdAtIso = CryptoSupport.nowIso(),
           entries = backupEntries.distinctBy { it.originalPath },
+          rootDirectories = partitionRoots.map { it.second },
         )
       } else {
         null
@@ -535,21 +642,28 @@ object RootBridge {
         onProgress(processed, total, "Suppression .appsign.bak ($processed/$total)")
       }
 
-      // Sweep any remaining orphaned regular *.appsign.bak in rootDirectory (never following symlinks)
-      val rootPath = manifest.rootDirectory.trim()
-      if (rootPath.isNotBlank() && errors.isEmpty()) {
-        val qRoot = shellQuote(rootPath)
-        val sweepScript =
-          """
-          if [ -d $qRoot ]; then
-            EXTRA=${'$'}(find $qRoot -mindepth 1 -type l -prune -o -type f -name '*.appsign.bak' -print 2>/dev/null | wc -l | tr -d ' ')
-            find $qRoot -mindepth 1 -type l -prune -o -type f -name '*.appsign.bak' -exec rm -f {} + 2>/dev/null || true
-            echo "__SWEEP__=${'$'}EXTRA"
-          fi
-          """.trimIndent()
-        val sweepRes = executeRootScript(sweepScript, timeoutSeconds = 45)
-        val extra = Regex("""__SWEEP__=(\d+)""").find(sweepRes.output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        deleted += extra
+      // Sweep any remaining orphaned regular *.appsign.bak across all rootDirectories (never following symlinks)
+      val sweepRoots =
+        manifest.rootDirectories
+          .ifEmpty { listOf(manifest.rootDirectory) }
+          .map { it.trim() }
+          .filter { it.isNotBlank() }
+          .distinct()
+      if (sweepRoots.isNotEmpty() && errors.isEmpty()) {
+        for (rootPath in sweepRoots) {
+          val qRoot = shellQuote(rootPath)
+          val sweepScript =
+            """
+            if [ -d $qRoot ]; then
+              EXTRA=${'$'}(find $qRoot -mindepth 1 -type l -prune -o -type f -name '*.appsign.bak' -print 2>/dev/null | wc -l | tr -d ' ')
+              find $qRoot -mindepth 1 -type l -prune -o -type f -name '*.appsign.bak' -exec rm -f {} + 2>/dev/null || true
+              echo "__SWEEP__=${'$'}EXTRA"
+            fi
+            """.trimIndent()
+          val sweepRes = executeRootScript(sweepScript, timeoutSeconds = 45)
+          val extra = Regex("""__SWEEP__=(\d+)""").find(sweepRes.output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+          deleted += extra
+        }
       }
 
       deleted to errors

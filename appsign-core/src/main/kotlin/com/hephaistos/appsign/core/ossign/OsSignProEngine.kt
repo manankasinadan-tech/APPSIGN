@@ -3,6 +3,7 @@ package com.hephaistos.appsign.core.ossign
 import com.hephaistos.appsign.core.apk.ApkSignerEngine
 import com.hephaistos.appsign.core.apk.ApkVerifierEngine
 import com.hephaistos.appsign.core.apk.JarSignerEngine
+import com.hephaistos.appsign.core.apk.PureJvmZipAligner
 import com.hephaistos.appsign.core.ask.AskKeyManager
 import com.hephaistos.appsign.core.crypto.CryptoSupport
 import com.hephaistos.appsign.core.model.AskContainer
@@ -19,6 +20,7 @@ import com.hephaistos.appsign.core.model.OsDisposition
 import com.hephaistos.appsign.core.model.OsPermissionReference
 import com.hephaistos.appsign.core.model.OsProLogEntry
 import com.hephaistos.appsign.core.model.OsProLogLevel
+import com.hephaistos.appsign.core.model.OsProSourceMode
 import com.hephaistos.appsign.core.model.OsReferenceFormat
 import com.hephaistos.appsign.core.model.OsResignKeyStrategy
 import com.hephaistos.appsign.core.model.OsScannedArtifact
@@ -33,6 +35,7 @@ import com.hephaistos.appsign.core.model.SigningOptions
 import com.hephaistos.appsign.core.model.UnlockedKeyMaterial
 import com.hephaistos.appsign.core.model.VerificationStatus
 import com.hephaistos.appsign.core.pro.ResignProEngine
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileVisitOption
@@ -40,7 +43,6 @@ import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
-import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.cert.X509Certificate
 import java.time.Duration
@@ -50,7 +52,15 @@ import java.time.format.DateTimeFormatter
 import java.util.EnumSet
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+data class PartitionRootSpec(
+  val partitionTag: String,
+  val scanDir: File,
+  val originalPath: String,
+)
 
 object OsSignProEngine {
 
@@ -58,6 +68,7 @@ object OsSignProEngine {
   private val timeFmt = DateTimeFormatter.ofPattern("HH:mm:ss")
   private val logCounter = AtomicLong(1L)
 
+  private val knownPartitionNames = setOf("system", "system_ext", "product", "vendor", "odm", "vendor_dlkm", "odm_dlkm")
   private val hexCertRegex = Regex("""\b(308[0-9a-fA-F]{120,})\b""")
   private val pemCertRegex =
     Regex("""-----BEGIN CERTIFICATE-----[\r\n\sA-Za-z0-9+/=]+-----END CERTIFICATE-----""")
@@ -72,20 +83,6 @@ object OsSignProEngine {
 
   private val textLikeExtensions =
     setOf("xml", "conf", "cfg", "pem", "crt", "cer", "txt", "json", "prop", "rc", "policy", "info")
-
-  private val criticalSharedUserIds =
-    setOf(
-      "android.uid.system",
-      "android.uid.phone",
-      "android.uid.bluetooth",
-      "android.uid.nfc",
-      "android.uid.networkstack",
-      "android.uid.se",
-      "android.uid.shell",
-      "android.uid.systemui",
-      "android.media",
-      "android.uid.shared",
-    )
 
   private fun emitLog(
     onLog: (OsProLogEntry) -> Unit,
@@ -102,6 +99,46 @@ object OsSignProEngine {
     )
   }
 
+  /**
+   * Discovers real (non-symlink) GSI partition folders from a chosen directory.
+   * If the user selects `.../system` inside an unpacked GSI folder alongside `system_ext`,
+   * `product`, `vendor`, or `odm`, all sibling real partitions are automatically included.
+   */
+  fun discoverLocalGsiPartitions(selectedDir: File): List<PartitionRootSpec> {
+    if (!selectedDir.exists() || !selectedDir.isDirectory || Files.isSymbolicLink(selectedDir.toPath())) {
+      return emptyList()
+    }
+    val nameLower = selectedDir.name.lowercase()
+    val parent = selectedDir.parentFile
+    if (nameLower in knownPartitionNames && parent != null && parent.isDirectory) {
+      val siblings =
+        parent.listFiles()
+          ?.filter { f ->
+            f.isDirectory &&
+              !Files.isSymbolicLink(f.toPath()) &&
+              f.name.lowercase() in knownPartitionNames
+          }
+          ?.sortedBy { it.name.lowercase() }
+          .orEmpty()
+      if (siblings.size > 1) {
+        return siblings.map { dir ->
+          PartitionRootSpec(
+            partitionTag = dir.name,
+            scanDir = dir,
+            originalPath = dir.absolutePath,
+          )
+        }
+      }
+    }
+    return listOf(
+      PartitionRootSpec(
+        partitionTag = selectedDir.name.ifBlank { "root" },
+        scanDir = selectedDir,
+        originalPath = selectedDir.absolutePath,
+      )
+    )
+  }
+
   fun analyzeDirectoryPro(
     rootDir: File,
     displayRootPath: String? = null,
@@ -110,78 +147,137 @@ object OsSignProEngine {
     onLog: (OsProLogEntry) -> Unit = {},
     onProgress: (scannedCount: Int, currentName: String) -> Unit = { _, _ -> },
   ): OsSignInspectionReport {
-    if (!rootDir.exists() || !rootDir.isDirectory) {
-      throw IllegalArgumentException("Target directory not found: ${rootDir.absolutePath}")
-    }
-    val startNs = System.nanoTime()
-    val rootPath = rootDir.toPath()
-    val effectiveRootLabel = displayRootPath ?: rootDir.absolutePath
+    val partitionSpecs =
+      if (displayRootPath == null && rootDir.exists() && rootDir.isDirectory) {
+        discoverLocalGsiPartitions(rootDir).ifEmpty {
+          listOf(PartitionRootSpec(rootDir.name.ifBlank { "root" }, rootDir, rootDir.absolutePath))
+        }
+      } else {
+        listOf(
+          PartitionRootSpec(
+            partitionTag = File(displayRootPath ?: rootDir.absolutePath).name.ifBlank { "root" },
+            scanDir = rootDir,
+            originalPath = displayRootPath ?: rootDir.absolutePath,
+          )
+        )
+      }
+    return analyzeRootsPro(
+      partitionSpecs = partitionSpecs,
+      sourceMode = OsProSourceMode.GSI_UNIFIED,
+      displayRootLabel = displayRootPath ?: rootDir.absolutePath,
+      extraSymlinksIgnored = extraSymlinksIgnored,
+      remoteSidecarRelativePaths = remoteSidecarRelativePaths,
+      onLog = onLog,
+      onProgress = onProgress,
+    )
+  }
 
-    emitLog(onLog, OsProLogLevel.INFO, "Analyse OS SIGN PRO démarrée : $effectiveRootLabel")
+  fun analyzeRootsPro(
+    partitionSpecs: List<PartitionRootSpec>,
+    sourceMode: OsProSourceMode,
+    displayRootLabel: String,
+    extraSymlinksIgnored: Int = 0,
+    remoteSidecarRelativePaths: List<String> = emptyList(),
+    onLog: (OsProLogEntry) -> Unit = {},
+    onProgress: (scannedCount: Int, currentName: String) -> Unit = { _, _ -> },
+  ): OsSignInspectionReport {
+    if (partitionSpecs.isEmpty()) {
+      throw IllegalArgumentException("Aucun répertoire cible fourni.")
+    }
+    partitionSpecs.forEach { spec ->
+      if (!spec.scanDir.exists() || !spec.scanDir.isDirectory) {
+        throw IllegalArgumentException("Target directory not found: ${spec.scanDir.absolutePath}")
+      }
+    }
+
+    val startNs = System.nanoTime()
+    val multiRoot = partitionSpecs.size > 1
+    emitLog(
+      onLog,
+      OsProLogLevel.INFO,
+      "Analyse OS SIGN PRO (${sourceMode.name}) sur ${partitionSpecs.size} racine(s) : ${partitionSpecs.joinToString { it.originalPath }}",
+    )
+
+    data class ScannedCandidate(
+      val partitionTag: String,
+      val relPath: String,
+      val file: File,
+    )
 
     var totalVisited = 0
     var localSymlinksIgnored = 0
-    val binaryCandidates = mutableListOf<File>()
-    val refCandidates = mutableListOf<File>()
+    val binaryCandidates = mutableListOf<ScannedCandidate>()
+    val refCandidates = mutableListOf<ScannedCandidate>()
     val localSidecarFiles = mutableListOf<Pair<String, File>>()
 
-    Files.walkFileTree(
-      rootPath,
-      EnumSet.noneOf(FileVisitOption::class.java),
-      Int.MAX_VALUE,
-      object : SimpleFileVisitor<Path>() {
-        override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-          if (Files.isSymbolicLink(dir) || attrs.isSymbolicLink) {
-            localSymlinksIgnored++
-            val rel = runCatching { rootPath.relativize(dir).toString() }.getOrDefault(dir.fileName.toString())
-            emitLog(onLog, OsProLogLevel.SKIP, "Symlink dossier ignoré : $rel")
-            return FileVisitResult.SKIP_SUBTREE
-          }
-          return FileVisitResult.CONTINUE
-        }
-
-        override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-          if (Files.isSymbolicLink(file) || attrs.isSymbolicLink) {
-            localSymlinksIgnored++
+    for (spec in partitionSpecs) {
+      val rootPath = spec.scanDir.toPath()
+      Files.walkFileTree(
+        rootPath,
+        EnumSet.noneOf(FileVisitOption::class.java),
+        Int.MAX_VALUE,
+        object : SimpleFileVisitor<Path>() {
+          override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+            if (Files.isSymbolicLink(dir) || attrs.isSymbolicLink) {
+              localSymlinksIgnored++
+              val rawRel = runCatching { rootPath.relativize(dir).toString() }.getOrDefault(dir.fileName.toString())
+              val prefixed = if (multiRoot) "${spec.partitionTag}/$rawRel" else rawRel
+              emitLog(onLog, OsProLogLevel.SKIP, "Symlink dossier ignoré : $prefixed")
+              return FileVisitResult.SKIP_SUBTREE
+            }
             return FileVisitResult.CONTINUE
           }
-          if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
 
-          val f = file.toFile()
-          val nameLower = f.name.lowercase()
-          if (nameLower.endsWith(".appsign.bak") || nameLower.endsWith(".bak")) {
+          override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+            if (Files.isSymbolicLink(file) || attrs.isSymbolicLink) {
+              localSymlinksIgnored++
+              return FileVisitResult.CONTINUE
+            }
+            if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
+
+            val f = file.toFile()
+            val nameLower = f.name.lowercase()
+            if (nameLower.endsWith(".appsign.bak") || nameLower.endsWith(".bak")) {
+              return FileVisitResult.CONTINUE
+            }
+            totalVisited++
+            if (totalVisited % 50 == 0) {
+              onProgress(totalVisited, f.name)
+            }
+
+            val rawRel = rootPath.relativize(file).toString().replace('\\', '/')
+            val effectiveRel = if (multiRoot) "${spec.partitionTag}/$rawRel" else rawRel
+            val partTag = inferPartitionTag(spec.partitionTag, rawRel, multiRoot)
+            val ext = f.extension.lowercase()
+            when {
+              ext == "apk" || ext == "apex" || ext == "jar" || ext == "capex" -> {
+                binaryCandidates += ScannedCandidate(partTag, effectiveRel, f)
+              }
+              ext == "odex" || ext == "vdex" || ext == "art" || ext == "fsv_meta" -> {
+                localSidecarFiles += (effectiveRel to f)
+              }
+              nameLower == "otacerts.zip" -> {
+                refCandidates += ScannedCandidate(partTag, effectiveRel, f)
+              }
+              ext == "der" || ext == "pem" || ext == "crt" || ext == "cer" || ext == "avbpubkey" || ext == "pubkey" -> {
+                refCandidates += ScannedCandidate(partTag, effectiveRel, f)
+              }
+              ext in textLikeExtensions || (f.length() in 1L..MAX_TEXT_SCAN_BYTES && ext !in binarySkipExtensions && looksLikeTextFile(f)) -> {
+                refCandidates += ScannedCandidate(partTag, effectiveRel, f)
+              }
+            }
             return FileVisitResult.CONTINUE
           }
-          totalVisited++
-          if (totalVisited % 50 == 0) {
-            onProgress(totalVisited, f.name)
-          }
 
-          val rel = rootPath.relativize(file).toString().replace('\\', '/')
-          val ext = f.extension.lowercase()
-          when {
-            ext == "apk" || ext == "apex" || ext == "jar" || ext == "capex" -> binaryCandidates += f
-            ext == "odex" || ext == "vdex" || ext == "art" || ext == "fsv_meta" -> {
-              localSidecarFiles += (rel to f)
+          override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+            if (Files.isSymbolicLink(file)) {
+              localSymlinksIgnored++
             }
-            ext == "der" || ext == "pem" || ext == "crt" || ext == "cer" || ext == "avbpubkey" || ext == "pubkey" -> {
-              refCandidates += f
-            }
-            ext in textLikeExtensions || (f.length() in 1L..MAX_TEXT_SCAN_BYTES && ext !in binarySkipExtensions && looksLikeTextFile(f)) -> {
-              refCandidates += f
-            }
+            return FileVisitResult.CONTINUE
           }
-          return FileVisitResult.CONTINUE
-        }
-
-        override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
-          if (Files.isSymbolicLink(file)) {
-            localSymlinksIgnored++
-          }
-          return FileVisitResult.CONTINUE
-        }
-      },
-    )
+        },
+      )
+    }
 
     val totalSymlinksIgnored = localSymlinksIgnored + extraSymlinksIgnored
     emitLog(
@@ -194,10 +290,9 @@ object OsSignProEngine {
     val certBySha256 = linkedMapOf<String, CertificateDetails>()
     val certsX509BySha256 = linkedMapOf<String, X509Certificate>()
 
-    for ((idx, binFile) in binaryCandidates.withIndex()) {
-      onProgress(idx + 1, binFile.name)
-      val rel = rootPath.relativize(binFile.toPath()).toString().replace('\\', '/')
-      val artifact = inspectBinaryArtifactPro(binFile, rel)
+    for ((idx, cand) in binaryCandidates.withIndex()) {
+      onProgress(idx + 1, cand.file.name)
+      val artifact = inspectBinaryArtifactPro(cand.file, cand.relPath, cand.partitionTag)
       scannedArtifacts += artifact
 
       if (artifact.trustAction == OsTrustAction.REQUIRES_RESIGN) {
@@ -208,7 +303,7 @@ object OsSignProEngine {
           emitLog(
             onLog,
             if (artifact.apexHasEmbeddedPubKey) OsProLogLevel.WARN else OsProLogLevel.ANALYZE,
-            "${artifact.kind.name} $rel ($schemesStr)$pkgNote$uidNote",
+            "[${artifact.partitionTag}] ${artifact.kind.name} ${artifact.relativePath} ($schemesStr)$pkgNote$uidNote",
           )
         }
       }
@@ -221,7 +316,7 @@ object OsSignProEngine {
         )
       }
       if (artifact.kind == OsArtifactKind.JAR && artifact.trustAction == OsTrustAction.REQUIRES_RESIGN) {
-        val jarRes = JarSignerEngine.verifyJar(binFile)
+        val jarRes = JarSignerEngine.verifyJar(cand.file)
         jarRes.signers.forEach { details ->
           certBySha256.putIfAbsent(details.fingerprints.sha256, details)
           certsX509BySha256.putIfAbsent(
@@ -232,7 +327,7 @@ object OsSignProEngine {
       }
     }
 
-    // Scan permission/config/fsverity references
+    // Scan permission/config/fsverity/otacerts.zip references across all roots
     val refMatches = mutableListOf<OsPermissionReference>()
     val seinfoHintsBySha = mutableMapOf<String, String>()
     val signerSha256ColonToCert = certBySha256.keys.associateBy { it.lowercase() }
@@ -242,12 +337,11 @@ object OsSignProEngine {
     val signerSha1CompactToSha256 =
       certBySha256.values.associate { it.fingerprints.sha1.replace(":", "").lowercase() to it.fingerprints.sha256 }
 
-    for (refFile in refCandidates) {
-      val rel = rootPath.relativize(refFile.toPath()).toString().replace('\\', '/')
+    for (cand in refCandidates) {
       val hits =
         scanReferenceFile(
-          file = refFile,
-          relativePath = rel,
+          file = cand.file,
+          relativePath = cand.relPath,
           knownCertsBySha256 = certBySha256,
           seinfoHintsBySha = seinfoHintsBySha,
           signerSha256ColonToCert = signerSha256ColonToCert,
@@ -259,7 +353,7 @@ object OsSignProEngine {
         emitLog(
           onLog,
           OsProLogLevel.INFO,
-          "Référence crypto détectée : $rel (${hits.size} correspondance(s))",
+          "Référence crypto détectée : ${cand.relPath} (${hits.size} correspondance(s))",
         )
         refMatches += hits
       }
@@ -285,7 +379,7 @@ object OsSignProEngine {
           else OsSidecarKind.OAT_ARTIFACT
         val absPath =
           localSidecarFiles.firstOrNull { it.first == sidecarRel }?.second?.absolutePath
-            ?: File(effectiveRootLabel, sidecarRel).absolutePath
+            ?: resolveRemoteAbsolutePath(sidecarRel, partitionSpecs)
         OsSidecarItem(
           relativePath = sidecarRel,
           absolutePath = absPath,
@@ -312,6 +406,9 @@ object OsSignProEngine {
         groupedBySha.putIfAbsent(ref.matchedSignerSha256, mutableListOf())
       }
     }
+
+    // --- ZERO-ASSUMPTION DYNAMIC TRUST GRAPH CLASSIFICATION ---
+    val graphDecisions = buildDynamicTrustGraph(groupedBySha, refMatches)
 
     val rawLabels =
       groupedBySha.entries.mapIndexed { index, (sha256, members) ->
@@ -341,13 +438,14 @@ object OsSignProEngine {
             Duration.between(s, e).toDays().coerceIn(365L, 36500L)
           }.getOrDefault(365L * 25L)
 
-        val (disposition, dispReason) = classifyGroupDisposition(certDetails, members, refsForGroup)
-        val updatedMembers = members.map { it.copy(disposition = disposition) }.sortedBy { it.relativePath }
+        val decision = graphDecisions.getValue(sha256)
+        val updatedMembers = members.map { it.copy(disposition = decision.disposition) }.sortedBy { it.relativePath }
         val samplePkgs = updatedMembers.mapNotNull { it.packageName }.distinct().take(8)
         val sharedUids = updatedMembers.mapNotNull { it.sharedUserId }.distinct()
+        val partitions = updatedMembers.mapNotNull { it.partitionTag.takeIf(String::isNotBlank) }.distinct().sorted()
 
         val logLevel =
-          when (disposition) {
+          when (decision.disposition) {
             OsDisposition.CRITICAL_AOSP -> OsProLogLevel.OK
             OsDisposition.SKIP_GMS_3P,
             OsDisposition.SKIP_LOCKED_APEX -> OsProLogLevel.SKIP
@@ -356,7 +454,7 @@ object OsSignProEngine {
         emitLog(
           onLog,
           logLevel,
-          "Groupe '$finalLabel' (${updatedMembers.size} binaires, ${refsForGroup.size} réfs) -> ${disposition.name} : $dispReason",
+          "Groupe '$finalLabel' (${updatedMembers.size} binaires [${partitions.joinToString("+")}], ${refsForGroup.size} réfs) -> ${decision.disposition.name} : ${decision.reason}",
         )
 
         OsSignatureGroup(
@@ -371,10 +469,12 @@ object OsSignProEngine {
           hasMultipleSignersInMembers = updatedMembers.any { it.allSignerSha256s.size > 1 },
           hasKeyRotationInMembers = updatedMembers.any { it.apkReport?.keyRotation?.hasRotation == true },
           validityDays = validityDays,
-          disposition = disposition,
-          dispositionReason = dispReason,
+          disposition = decision.disposition,
+          dispositionReason = decision.reason,
           samplePackages = samplePkgs,
           sharedUserIds = sharedUids,
+          partitions = partitions,
+          trustEdges = decision.edges,
         )
       }.sortedWith(
         compareBy<OsSignatureGroup> {
@@ -402,31 +502,32 @@ object OsSignProEngine {
     }
 
     val coherenceHints = buildList {
-      add("Critiques AOSP ciblés : $aospCount binaire(s) • GMS/3P ignorés : $gmsCount • APEX verrouillés ignorés : $apexLockedCount.")
+      add("Partitions analysées (${partitionSpecs.size}) : ${partitionSpecs.joinToString(", ") { it.partitionTag }}.")
+      add("Socle OS critique (graphe dynamique) : $aospCount binaire(s) • Feuilles isolées : $gmsCount • APEX verrouillés : $apexLockedCount.")
       if (oatSidecarCount > 0) {
-        add("$oatSidecarCount fichier(s) ART/OAT (.odex/.vdex/.art) liés détectés : seront sauvegardés (.bak) et nettoyés lors de la resignature.")
+        add("$oatSidecarCount fichier(s) ART/OAT (.odex/.vdex/.art) liés détectés : seront sauvegardés (.bak) et nettoyés.")
       }
       if (fsvSidecarCount > 0) {
-        add("$fsvSidecarCount métadonnée(s) .fsv_meta détectées : seront sauvegardées (.bak) et supprimées après resignature.")
+        add("$fsvSidecarCount métadonnée(s) .fsv_meta détectées : seront sauvegardées (.bak) et supprimées.")
       }
     }
 
     val trustChainSummary = buildList {
-      add("OS SIGN PRO : ${rawGroups.size} groupe(s) de clés détectés sur ${signedArtifacts.size} binaire(s) signé(s).")
-      add("Portée AOSP critique : $aospCount binaire(s) • Exclus GMS/3P : $gmsCount • Exclus APEX verrouillés : $apexLockedCount.")
-      add("Sidecars détectés : $oatSidecarCount OAT/VDEX/ART • $fsvSidecarCount .fsv_meta • ${refMatches.size} référence(s) XML/PEM/fs-verity.")
-      add("Liens symboliques ignorés : $totalSymlinksIgnored • Non signés préservés : ${preservedArtifacts.size}.")
+      add("OS SIGN PRO : ${rawGroups.size} groupe(s) de clés sur ${signedArtifacts.size} binaire(s) (${partitionSpecs.size} partition(s)).")
+      add("Graphe OS critique : $aospCount binaire(s) • Feuilles isolées : $gmsCount • APEX verrouillés : $apexLockedCount.")
+      add("Sidecars : $oatSidecarCount OAT/VDEX/ART • $fsvSidecarCount .fsv_meta • ${refMatches.size} référence(s) XML/PEM/fs-verity/OTA.")
+      add("Symlinks ignorés : $totalSymlinksIgnored • Non signés préservés : ${preservedArtifacts.size}.")
     }
 
     val durationMs = (System.nanoTime() - startNs) / 1_000_000L
     emitLog(
       onLog,
       OsProLogLevel.OK,
-      "Vérification OS SIGN PRO terminée en ${durationMs} ms : $aospCount critiques AOSP prêts, $gmsCount GMS/3P ignorés, $apexLockedCount APEX verrouillés ignorés.",
+      "Vérification OS SIGN PRO terminée en ${durationMs} ms : $aospCount critiques OS prêts, $gmsCount feuilles isolées, $apexLockedCount APEX verrouillés.",
     )
 
     return OsSignInspectionReport(
-      rootDirectory = effectiveRootLabel,
+      rootDirectory = displayRootLabel,
       scannedAtIso = CryptoSupport.nowIso(),
       durationMs = durationMs,
       totalFilesVisited = totalVisited,
@@ -440,7 +541,190 @@ object OsSignProEngine {
       warnings = warnings,
       sidecarItems = linkedSidecars.sortedBy { it.relativePath },
       coherenceHints = coherenceHints,
+      sourceMode = sourceMode,
+      partitionRoots = partitionSpecs.map { it.originalPath },
     )
+  }
+
+  private data class GroupGraphDecision(
+    val disposition: OsDisposition,
+    val reason: String,
+    val edges: List<String>,
+  )
+
+  /**
+   * Builds the OS trust graph dynamically from observed cryptographic, manifest, and XML/SELinux
+   * facts across all analyzed partitions without any hardcoded package prefix blacklists.
+   */
+  private fun buildDynamicTrustGraph(
+    groupedBySha: Map<String, List<OsScannedArtifact>>,
+    refMatches: List<OsPermissionReference>,
+  ): Map<String, GroupGraphDecision> {
+    val allArtifacts = groupedBySha.values.flatten()
+    val pkgToGroupShas = mutableMapOf<String, MutableSet<String>>()
+    val sharedUidToGroupShas = mutableMapOf<String, MutableSet<String>>()
+    val sigPermProducerToGroupShas = mutableMapOf<String, MutableSet<String>>()
+
+    for ((sha, members) in groupedBySha) {
+      for (m in members) {
+        m.packageName?.takeIf(String::isNotBlank)?.let { pkg ->
+          pkgToGroupShas.getOrPut(pkg) { mutableSetOf() } += sha
+        }
+        m.sharedUserId?.takeIf(String::isNotBlank)?.let { uid ->
+          sharedUidToGroupShas.getOrPut(uid) { mutableSetOf() } += sha
+        }
+        for (perm in m.declaredSignaturePermissions) {
+          sigPermProducerToGroupShas.getOrPut(perm) { mutableSetOf() } += sha
+        }
+      }
+    }
+
+    val anchorEdgesBySha = groupedBySha.keys.associateWith { mutableListOf<String>() }
+    val lockedApexShas = mutableSetOf<String>()
+    val criticalShas = mutableSetOf<String>()
+
+    // 1. Seed direct infrastructure & security-reference anchors
+    for ((sha, members) in groupedBySha) {
+      val refs = refMatches.filter { it.matchedSignerSha256 == sha }
+      if (members.isNotEmpty() && members.all { it.kind == OsArtifactKind.APEX && it.apexHasEmbeddedPubKey }) {
+        lockedApexShas += sha
+        anchorEdgesBySha.getValue(sha) += "APEX avec apex_pubkey interne verrouillée"
+        continue
+      }
+
+      val edges = anchorEdgesBySha.getValue(sha)
+      val hasPlatformPkg = members.any { it.packageName == "android" || it.coreApp }
+      val hasFrameworkOrJar = members.any { it.inferredRole == "framework" || it.kind == OsArtifactKind.JAR }
+      val hasOverlay = members.any { it.overlayTargetPackage != null || it.inferredRole == "overlay" }
+      val securityRefs =
+        refs.filter { ref ->
+          val p = ref.relativePath.lowercase()
+          p.contains("mac_permissions") ||
+            p.contains("selinux") ||
+            p.contains("fsverity") ||
+            p.contains("otacerts") ||
+            p.contains("etc/security") ||
+            ref.format == OsReferenceFormat.STANDALONE_CERT_FILE ||
+            ref.format == OsReferenceFormat.OTA_CERTS_ZIP
+        }
+      val hasAndroidUid = members.any { m -> m.sharedUserId?.startsWith("android.uid.") == true }
+      val sharedWithMultiUids =
+        members.mapNotNull { it.sharedUserId }.any { uid ->
+          (sharedUidToGroupShas[uid]?.size ?: 0) >= 1 && allArtifacts.count { it.sharedUserId == uid } >= 2
+        }
+
+      if (hasPlatformPkg) edges += "Paquet cœur OS (android / coreApp)"
+      if (hasFrameworkOrJar) edges += "Composant framework / JAR signé"
+      if (hasOverlay) edges += "Overlay RRO système"
+      if (securityRefs.isNotEmpty()) {
+        edges += "Référencé dans ${securityRefs.map { File(it.relativePath).name }.distinct().take(3).joinToString()}"
+      }
+      if (hasAndroidUid || sharedWithMultiUids) {
+        val uids = members.mapNotNull { it.sharedUserId }.distinct().take(2).joinToString()
+        edges += "sharedUserId système ($uids)"
+      }
+
+      if (hasPlatformPkg || hasFrameworkOrJar || hasOverlay || securityRefs.isNotEmpty() || hasAndroidUid || sharedWithMultiUids) {
+        criticalShas += sha
+      }
+    }
+
+    // 2. Propagate trust edges across groups (co-signers, sharedUserId, overlay targets, signature permissions)
+    var changed = true
+    while (changed) {
+      changed = false
+      val criticalRequestedPerms =
+        criticalShas.flatMap { cSha -> groupedBySha[cSha].orEmpty() }.flatMap { it.requestedPermissions }.toSet()
+      for ((sha, members) in groupedBySha) {
+        if (sha in criticalShas || sha in lockedApexShas) continue
+        val edges = anchorEdgesBySha.getValue(sha)
+        var linked = false
+
+        // Co-signer / V3 rotation edge
+        val linkedCoSigner =
+          members.flatMap { it.allSignerSha256s }.firstOrNull { coSha -> coSha != sha && coSha in criticalShas }
+        if (linkedCoSigner != null) {
+          edges += "Co-signataire lié à un groupe critique"
+          linked = true
+        }
+
+        // sharedUserId edge to an existing critical group
+        val sharedUidMatch =
+          members.mapNotNull { it.sharedUserId }.firstOrNull { uid ->
+            sharedUidToGroupShas[uid].orEmpty().any { otherSha -> otherSha in criticalShas }
+          }
+        if (sharedUidMatch != null) {
+          edges += "Partage sharedUserId ($sharedUidMatch) avec groupe critique"
+          linked = true
+        }
+
+        // Overlay targetPackage -> target group edge
+        val overlayMatch =
+          members.mapNotNull { it.overlayTargetPackage }.firstOrNull { targetPkg ->
+            pkgToGroupShas[targetPkg].orEmpty().any { targetSha -> targetSha in criticalShas }
+          }
+        if (overlayMatch != null) {
+          edges += "Overlay ciblant $overlayMatch (critique)"
+          linked = true
+        }
+
+        // Signature-permission provider edge: critical group consumes a signature permission declared by this group
+        val matchingDeclaredPerm =
+          members.flatMap { it.declaredSignaturePermissions }.firstOrNull { it in criticalRequestedPerms }
+        if (matchingDeclaredPerm != null) {
+          edges += "Déclare permission signature consommée par l'OS ($matchingDeclaredPerm)"
+          linked = true
+        }
+
+        if (linked) {
+          criticalShas += sha
+          changed = true
+        }
+      }
+    }
+
+    // 3. Produce final dispositions & human-readable dynamic rationale
+    return groupedBySha.entries.associate { (sha, members) ->
+      val edges = anchorEdgesBySha.getValue(sha)
+      val decision =
+        when {
+          sha in lockedApexShas -> {
+            GroupGraphDecision(
+              disposition = OsDisposition.SKIP_LOCKED_APEX,
+              reason = "APEX avec apex_pubkey interne (protégé contre bootloop apexd)",
+              edges = edges.distinct(),
+            )
+          }
+          sha in criticalShas -> {
+            val partitionsSpan = members.mapNotNull { it.partitionTag.takeIf(String::isNotBlank) }.distinct()
+            val extraSpan =
+              if (partitionsSpan.size > 1) " • Multi-partitions (${partitionsSpan.joinToString("+")})" else ""
+            GroupGraphDecision(
+              disposition = OsDisposition.CRITICAL_AOSP,
+              reason = "${edges.distinct().take(2).joinToString(" • ")}$extraSpan",
+              edges = edges.distinct(),
+            )
+          }
+          else -> {
+            val refs = refMatches.filter { it.matchedSignerSha256 == sha }
+            if (refs.isNotEmpty()) {
+              val refEdge = "Référence trouvée (${refs.first().relativePath})"
+              GroupGraphDecision(
+                disposition = OsDisposition.CRITICAL_AOSP,
+                reason = refEdge,
+                edges = listOf(refEdge),
+              )
+            } else {
+              GroupGraphDecision(
+                disposition = OsDisposition.SKIP_GMS_3P,
+                reason = "Groupe feuille isolé (aucun lien clé avec framework, mac_permissions ou sharedUserId OS)",
+                edges = listOf("Clé autonome isolée (${members.size} paquet(s))"),
+              )
+            }
+          }
+        }
+      sha to decision
+    }
   }
 
   fun executeResignPro(
@@ -458,10 +742,8 @@ object OsSignProEngine {
     val startNs = System.nanoTime()
     askOutputDir.mkdirs()
 
-    val targetGroups =
-      inspection.groups.filter { it.groupId in selectedGroupIds }
-    val skippedGroups =
-      inspection.groups.filter { it.groupId !in selectedGroupIds }
+    val targetGroups = inspection.groups.filter { it.groupId in selectedGroupIds }
+    val skippedGroups = inspection.groups.filter { it.groupId !in selectedGroupIds }
 
     emitLog(
       onLog,
@@ -481,7 +763,7 @@ object OsSignProEngine {
     val generatedAskInspects = mutableListOf<AskInspectResult>()
     val warnings = mutableListOf<String>()
 
-    // 1. Resolve or generate .ask keys strictly for selected groups
+    // 1. Resolve or generate .ask keys strictly for selected groups (reusing the same key for every member of a group)
     for (group in targetGroups) {
       when (plan.strategy) {
         OsResignKeyStrategy.USE_EXISTING_KEYS -> {
@@ -565,7 +847,7 @@ object OsSignProEngine {
     val succeededGroupIds = mutableSetOf<String>()
     val expectedSignerByRelPath = mutableMapOf<String, String>()
 
-    // 2. Resign selected AOSP artifacts in place
+    // 2. Resign selected artifacts losslessly in place (avoiding ZipOutputStream recompression)
     for ((group, artifact) in selectedArtifacts) {
       stepCounter++
       onProgress(stepCounter, totalSteps, artifact.relativePath)
@@ -582,8 +864,7 @@ object OsSignProEngine {
 
       val outcome =
         runCatching {
-          val tempParent =
-            targetFile.parentFile?.takeIf { it.exists() && it.canWrite() } ?: askOutputDir
+          val tempParent = targetFile.parentFile?.takeIf { it.exists() && it.canWrite() } ?: askOutputDir
           val tempOut =
             File.createTempFile(
               "appsign_pro_resign_",
@@ -622,7 +903,6 @@ object OsSignProEngine {
               }
               OsArtifactKind.APK,
               OsArtifactKind.APEX -> {
-                // Only use selected/resolved co-signers; if a secondary co-signer wasn't selected, fall back cleanly to keyMaterial
                 val signerList =
                   artifact.allSignerSha256s.mapNotNull { sha ->
                     groupByOldSha[sha]?.let { resolvedKeys[it.groupId] }
@@ -658,13 +938,11 @@ object OsSignProEngine {
                 if (!res.success) {
                   throw IllegalStateException(res.errorMessage ?: "Signature APK/APEX échouée")
                 }
-                val backedUp =
-                  if (plan.createBackups) {
-                    OsSignResignEngine.ensureBackup(targetFile, "BINARY", backupEntries)
-                  } else {
-                    false
-                  }
-                OsSignResignEngine.replaceInPlaceSafely(tempOut, targetFile)
+                val (parityOk, parityErr) = PureJvmZipAligner.verifyZipParity(targetFile, tempOut)
+                if (!parityOk) {
+                  throw IllegalStateException("Intégrité ZIP rompue ($parityErr) sur ${artifact.relativePath}")
+                }
+
                 val verifyMinSdk =
                   targetMinSdk
                     ?: when {
@@ -672,10 +950,18 @@ object OsSignProEngine {
                       enableV2 -> 24
                       else -> 28
                     }
-                val postVerify = ApkVerifierEngine.verify(targetFile, minSdkOverride = verifyMinSdk)
+                val postVerify = ApkVerifierEngine.verify(tempOut, minSdkOverride = verifyMinSdk)
                 if (!postVerify.verified) {
                   throw IllegalStateException("Post-vérification invalide : ${postVerify.errors.joinToString()}")
                 }
+
+                val backedUp =
+                  if (plan.createBackups) {
+                    OsSignResignEngine.ensureBackup(targetFile, "BINARY", backupEntries)
+                  } else {
+                    false
+                  }
+                OsSignResignEngine.replaceInPlaceSafely(tempOut, targetFile)
                 succeededGroupIds += group.groupId
                 expectedSignerByRelPath[artifact.relativePath] =
                   CryptoSupport.certificateFingerprints(signerList.first().certificate).sha256
@@ -690,7 +976,7 @@ object OsSignProEngine {
                   newKeySha256 = newCertSha,
                   success = true,
                   backedUp = backedUp,
-                  details = "Signed ($schemeTag) & post-verified",
+                  details = "Signed ($schemeTag) & verified (ZIP parity OK)",
                 )
               }
             }
@@ -715,7 +1001,7 @@ object OsSignProEngine {
       outcomes += outcome
     }
 
-    // 3. Update permissions & fsverity certs ONLY for succeeded groups whose bytes actually change
+    // 3. Update permissions, fs-verity certs, and otacerts.zip ONLY for succeeded groups
     val newCertByOldSha =
       targetGroups
         .filter { grp -> grp.artifacts.isEmpty() || grp.groupId in succeededGroupIds }
@@ -732,7 +1018,12 @@ object OsSignProEngine {
       if (Files.isSymbolicLink(refFile.toPath()) || !refFile.exists()) continue
 
       runCatching {
-        val newBytes = OsSignResignEngine.computeUpdatedReferenceBytes(refFile, refsForFile, newCertByOldSha)
+        val newBytes =
+          if (refsForFile.any { it.format == OsReferenceFormat.OTA_CERTS_ZIP }) {
+            computeUpdatedOtaCertsZipBytes(refFile, newCertByOldSha)
+          } else {
+            OsSignResignEngine.computeUpdatedReferenceBytes(refFile, refsForFile, newCertByOldSha)
+          }
         if (newBytes != null) {
           if (plan.createBackups) {
             OsSignResignEngine.ensureBackup(refFile, "REFERENCE", backupEntries)
@@ -743,7 +1034,7 @@ object OsSignProEngine {
             updatedFsVerityRelPaths += relPath
             emitLog(onLog, OsProLogLevel.OK, "Certificat fs-verity mis à jour : $relPath")
           } else {
-            emitLog(onLog, OsProLogLevel.OK, "Référence permission mise à jour : $relPath")
+            emitLog(onLog, OsProLogLevel.OK, "Référence permission/OTA mise à jour : $relPath")
           }
         }
       }.onFailure { err ->
@@ -795,15 +1086,16 @@ object OsSignProEngine {
       }
     }
 
-    // 5. Post-resign coherence verification (binaries + references; local sidecar check when not deferred)
+    // 5. Post-resign coherence verification (signatures + references + sidecars + ZIP/4K/16K alignment)
     val coherenceReport =
       verifyPostResignCoherence(
         rootDir = File(inspection.rootDirectory),
         outcomes = outcomes,
         expectedSignerByRelPath = expectedSignerByRelPath,
-        updatedRefAbsPaths = updatedRefRelPaths.mapNotNull { rel ->
-          uniqueRefPaths.values.flatten().firstOrNull { it.relativePath == rel }?.absolutePath
-        }.distinct(),
+        updatedRefAbsPaths =
+          updatedRefRelPaths.mapNotNull { rel ->
+            uniqueRefPaths.values.flatten().firstOrNull { it.relativePath == rel }?.absolutePath
+          }.distinct(),
         oldCertShasReplaced = newCertByOldSha.keys,
         localSidecarsToConfirmDeleted =
           if (deferSidecarDeletionToCaller) emptyList()
@@ -818,6 +1110,7 @@ object OsSignProEngine {
           rootDirectory = inspection.rootDirectory,
           createdAtIso = CryptoSupport.nowIso(),
           entries = backupEntries.distinctBy { it.originalPath },
+          rootDirectories = inspection.partitionRoots,
         )
       } else {
         null
@@ -869,6 +1162,8 @@ object OsSignProEngine {
     // Check 1: All resigned outcomes succeeded and match expected new signer
     val failedOutcomes = outcomes.filter { !it.success }
     val signerMismatches = mutableListOf<String>()
+    val misalignedApks = mutableListOf<String>()
+
     for (out in outcomes.filter { it.success }) {
       val expectedSha = expectedSignerByRelPath[out.relativePath] ?: continue
       val file = File(out.absolutePath)
@@ -885,6 +1180,12 @@ object OsSignProEngine {
       if (actualSha != expectedSha) {
         signerMismatches += "${out.relativePath} (signer mismatch)"
       }
+      if (out.kind != OsArtifactKind.JAR.name) {
+        val zipProf = PureJvmZipAligner.inspectZipProfile(file)
+        if (!zipProf.validZip || !zipProf.hasManifest || !zipProf.allStoredAligned) {
+          misalignedApks += out.relativePath
+        }
+      }
     }
     checks +=
       OsCoherenceCheck(
@@ -893,13 +1194,23 @@ object OsSignProEngine {
         details =
           when {
             outcomes.isEmpty() -> "Aucun binaire ciblé"
-            failedOutcomes.isNotEmpty() -> "${failedOutcomes.size} échec(s) de signature : ${failedOutcomes.take(3).joinToString { it.relativePath }}"
+            failedOutcomes.isNotEmpty() -> "${failedOutcomes.size} échec(s) : ${failedOutcomes.take(3).joinToString { it.relativePath }}"
             signerMismatches.isNotEmpty() -> "Empreinte inattendue : ${signerMismatches.take(3).joinToString()}"
             else -> "${outcomes.size}/${outcomes.size} binaires vérifiés avec la nouvelle identité"
           },
       )
 
-    // Check 2: No stale old certificate fingerprints remain in updated permission/fsverity files
+    // Check 2: ZIP structure & 4K/16K native alignment integrity
+    checks +=
+      OsCoherenceCheck(
+        name = "Intégrité ZIP & alignement 4K/16K",
+        passed = misalignedApks.isEmpty(),
+        details =
+          if (misalignedApks.isEmpty()) "Manifeste, resources.arsc et bibliothèques .so 100% conformes"
+          else "Anomalie ZIP/alignement sur : ${misalignedApks.take(3).joinToString()}",
+      )
+
+    // Check 3: No stale old certificate fingerprints remain in updated permission/fsverity files
     val staleRefHits = mutableListOf<String>()
     for (absPath in updatedRefAbsPaths) {
       val f = File(absPath)
@@ -913,6 +1224,17 @@ object OsSignProEngine {
         if (sha != null && sha in oldCertShasReplaced) {
           staleRefHits += f.name
         }
+      } else if (f.name.equals("otacerts.zip", ignoreCase = true)) {
+        runCatching {
+          ZipFile(f).use { zip ->
+            zip.entries().asSequence().filter { !it.isDirectory }.forEach { e ->
+              val cert = runCatching { CryptoSupport.parseX509Certificate(zip.getInputStream(e).readBytes()) }.getOrNull()
+              if (cert != null && CryptoSupport.certificateFingerprints(cert).sha256 in oldCertShasReplaced) {
+                staleRefHits += "${f.name}:${e.name}"
+              }
+            }
+          }
+        }
       } else {
         val text = runCatching { f.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
         for (oldSha in oldCertShasReplaced) {
@@ -924,14 +1246,14 @@ object OsSignProEngine {
     }
     checks +=
       OsCoherenceCheck(
-        name = "Références permissions & fs-verity",
+        name = "Références permissions, OTA & fs-verity",
         passed = staleRefHits.isEmpty(),
         details =
           if (staleRefHits.isEmpty()) "${updatedRefAbsPaths.size} fichier(s) de confiance synchronisés sans empreinte obsolète"
           else "Empreinte obsolète persistante dans : ${staleRefHits.distinct().joinToString()}",
       )
 
-    // Check 3: Sidecar cleanup verification (when checked locally; Root caller augments after su rm)
+    // Check 4: Sidecar cleanup verification
     val leftoverSidecars = localSidecarsToConfirmDeleted.filter { File(it.absolutePath).exists() }
     checks +=
       OsCoherenceCheck(
@@ -944,7 +1266,7 @@ object OsSignProEngine {
 
     val allPassed = checks.all { it.passed }
     val summary =
-      if (allPassed) "Partition cohérente (${rootDir.name}) : chaîne AOSP et références validées."
+      if (allPassed) "Partition cohérente (${rootDir.name}) : chaîne OS, ZIP/alignement et références validées."
       else "Attention : incohérence détectée dans l'audit post-signature."
 
     emitLog(
@@ -953,6 +1275,46 @@ object OsSignProEngine {
       "Audit cohérence : $summary",
     )
     return OsCoherenceReport(passed = allPassed, checks = checks, summary = summary)
+  }
+
+  private fun computeUpdatedOtaCertsZipBytes(
+    zipFile: File,
+    newCertByOldSha256: Map<String, X509Certificate>,
+  ): ByteArray? {
+    if (newCertByOldSha256.isEmpty()) return null
+    var anyChanged = false
+    val baos = ByteArrayOutputStream()
+    ZipFile(zipFile).use { zip ->
+      ZipOutputStream(baos).use { zos ->
+        for (entry in zip.entries().asSequence()) {
+          val origBytes = zip.getInputStream(entry).use { it.readBytes() }
+          var outBytes = origBytes
+          if (!entry.isDirectory) {
+            val parsed = runCatching { CryptoSupport.parseX509Certificate(origBytes) }.getOrNull()
+            if (parsed != null) {
+              val oldSha = CryptoSupport.certificateFingerprints(parsed).sha256
+              val replacement = newCertByOldSha256[oldSha]
+              if (replacement != null) {
+                val origText = origBytes.toString(Charsets.UTF_8)
+                outBytes =
+                  if (origText.contains("BEGIN CERTIFICATE")) {
+                    CryptoSupport.toPem("CERTIFICATE", replacement.encoded).toByteArray(Charsets.UTF_8)
+                  } else {
+                    replacement.encoded
+                  }
+                anyChanged = true
+              }
+            }
+          }
+          val outEntry = ZipEntry(entry.name)
+          outEntry.time = entry.time
+          zos.putNextEntry(outEntry)
+          zos.write(outBytes)
+          zos.closeEntry()
+        }
+      }
+    }
+    return if (anyChanged) baos.toByteArray() else null
   }
 
   private fun mirrorAskToArchiveDir(
@@ -974,7 +1336,11 @@ object OsSignProEngine {
     }
   }
 
-  private fun inspectBinaryArtifactPro(file: File, relativePath: String): OsScannedArtifact {
+  private fun inspectBinaryArtifactPro(
+    file: File,
+    relativePath: String,
+    partitionTag: String,
+  ): OsScannedArtifact {
     val ext = file.extension.lowercase()
     val inferredRole = inferArtifactRole(relativePath)
 
@@ -996,10 +1362,9 @@ object OsSignProEngine {
         schemes = if (jarRes.present) listOf(SignatureSchemeVersion.V1) else emptyList(),
         inferredRole = inferredRole,
         trustAction = action,
+        reason = if (action == OsTrustAction.REQUIRES_RESIGN) "JAR framework signé" else "JAR non signé préservé",
         disposition = if (action == OsTrustAction.REQUIRES_RESIGN) OsDisposition.CRITICAL_AOSP else OsDisposition.PRESERVED_UNSIGNED,
-        reason =
-          if (action == OsTrustAction.REQUIRES_RESIGN) "Archive JAR signée (bootclasspath/framework)"
-          else "Archive JAR non signée préservée",
+        partitionTag = partitionTag,
       )
     }
 
@@ -1013,17 +1378,15 @@ object OsSignProEngine {
         status = VerificationStatus.UNSIGNED,
         inferredRole = inferredRole,
         trustAction = OsTrustAction.UNSUPPORTED_ARCHIVE,
-        disposition = OsDisposition.SKIP_LOCKED_APEX,
-        reason = "Conteneur CAPEX compressé préservé",
+        reason = "CAPEX compressé préservé intact",
+        disposition = OsDisposition.PRESERVED_UNSIGNED,
+        partitionTag = partitionTag,
       )
     }
 
     val (isApex, hasApexPubKey) = detectApexStructure(file)
     val kind = if (isApex) OsArtifactKind.APEX else OsArtifactKind.APK
-    val manifestMeta =
-      if (kind == OsArtifactKind.APK) BinaryManifestInspector.inspectApkManifest(file)
-      else BinaryManifestMetadata()
-
+    val manifestMeta = BinaryManifestInspector.inspectApkManifest(file)
     val report = runCatching { ApkVerifierEngine.verify(file) }.getOrNull()
     if (report == null) {
       return OsScannedArtifact(
@@ -1035,19 +1398,22 @@ object OsSignProEngine {
         status = VerificationStatus.UNSIGNED,
         inferredRole = inferredRole,
         trustAction = OsTrustAction.UNSUPPORTED_ARCHIVE,
-        disposition = OsDisposition.PRESERVED_UNSIGNED,
+        reason = "Conteneur ZIP non-APK préservé",
         packageName = manifestMeta.packageName,
         sharedUserId = manifestMeta.sharedUserId,
         coreApp = manifestMeta.coreApp,
-        reason = "Conteneur illisible ou non-APK préservé",
+        disposition = OsDisposition.PRESERVED_UNSIGNED,
+        partitionTag = partitionTag,
+        declaredSignaturePermissions = manifestMeta.declaredSignaturePermissions,
+        requestedPermissions = manifestMeta.requestedPermissions,
+        overlayTargetPackage = manifestMeta.overlayTargetPackage,
       )
     }
 
     val primarySha = report.allUniqueSigners.firstOrNull()?.fingerprints?.sha256
     val presentSchemes = report.schemeResults.filter { it.present }.map { it.scheme }
     val hasSignatures = report.allUniqueSigners.isNotEmpty() && presentSchemes.isNotEmpty()
-    val trustAction =
-      if (hasSignatures) OsTrustAction.REQUIRES_RESIGN else OsTrustAction.PRESERVED_UNSIGNED
+    val trustAction = if (hasSignatures) OsTrustAction.REQUIRES_RESIGN else OsTrustAction.PRESERVED_UNSIGNED
 
     return OsScannedArtifact(
       relativePath = relativePath,
@@ -1080,86 +1446,36 @@ object OsSignProEngine {
           kind == OsArtifactKind.APEX && hasApexPubKey -> OsDisposition.SKIP_LOCKED_APEX
           else -> OsDisposition.CRITICAL_AOSP
         },
+      partitionTag = partitionTag,
+      declaredSignaturePermissions = manifestMeta.declaredSignaturePermissions,
+      requestedPermissions = manifestMeta.requestedPermissions,
+      overlayTargetPackage = manifestMeta.overlayTargetPackage,
     )
   }
 
-  private fun classifyGroupDisposition(
-    cert: CertificateDetails,
-    members: List<OsScannedArtifact>,
-    refs: List<OsPermissionReference>,
-  ): Pair<OsDisposition, String> {
-    if (members.isNotEmpty() && members.all { it.kind == OsArtifactKind.APEX }) {
-      val hasLocked = members.any { it.apexHasEmbeddedPubKey }
-      return if (hasLocked) {
-        OsDisposition.SKIP_LOCKED_APEX to "APEX avec apex_pubkey interne (protégé contre bootloop apexd)"
-      } else {
-        OsDisposition.CRITICAL_AOSP to "APEX sans apex_pubkey verrouillée"
+  private fun inferPartitionTag(
+    defaultRootTag: String,
+    rawRel: String,
+    multiRoot: Boolean,
+  ): String {
+    if (multiRoot) return defaultRootTag
+    val firstSeg = rawRel.substringBefore('/', "").lowercase()
+    return if (firstSeg in knownPartitionNames) firstSeg else defaultRootTag
+  }
+
+  private fun resolveRemoteAbsolutePath(
+    relPath: String,
+    specs: List<PartitionRootSpec>,
+  ): String {
+    if (specs.size > 1) {
+      val partTag = relPath.substringBefore('/', "")
+      val subRel = relPath.substringAfter('/', "")
+      val match = specs.firstOrNull { it.partitionTag == partTag }
+      if (match != null && subRel.isNotBlank()) {
+        return File(match.originalPath, subRel).absolutePath
       }
     }
-
-    val dnLower = "${cert.subjectDn} ${cert.issuerDn}".lowercase()
-    val hasCriticalRef =
-      refs.any { ref ->
-        val p = ref.relativePath.lowercase()
-        p.contains("mac_permissions") || p.contains("fsverity") || p.contains("otacerts") || p.contains("etc/security")
-      }
-    val hasCriticalUidOrCore =
-      members.any { m ->
-        m.coreApp ||
-          m.sharedUserId?.lowercase()?.let { uid ->
-            uid in criticalSharedUserIds || uid.startsWith("android.uid.") || uid.startsWith("com.android.")
-          } == true
-      }
-    val hasFrameworkOrOverlay =
-      members.any { it.inferredRole == "framework" || it.inferredRole == "overlay" || it.kind == OsArtifactKind.JAR }
-
-    val packages = members.mapNotNull { it.packageName?.lowercase() }
-    val allGmsOrThirdPartyPkg =
-      packages.isNotEmpty() &&
-        packages.all { pkg ->
-          pkg.startsWith("com.google.android.") ||
-            pkg == "com.android.vending" ||
-            pkg.startsWith("com.google.mainline.") ||
-            pkg.startsWith("com.google.ar.") ||
-            (!pkg.startsWith("com.android.") && !pkg.startsWith("android"))
-        }
-    val gmsCertDn =
-      dnLower.contains("o=google inc") ||
-        dnLower.contains("o=google llc") ||
-        dnLower.contains("cn=gms") ||
-        dnLower.contains("ou=google")
-    val aospCertDn =
-      dnLower.contains("cn=android") ||
-        dnLower.contains("ou=android") ||
-        dnLower.contains("o=aosp") ||
-        dnLower.contains("o=android") ||
-        dnLower.contains("testkey") ||
-        dnLower.contains("platform") ||
-        dnLower.contains("networkstack") ||
-        dnLower.contains("media") ||
-        dnLower.contains("lineage") ||
-        dnLower.contains("axion")
-
-    // Strong boot-critical AOSP signals always win
-    if (hasCriticalUidOrCore || hasCriticalRef || hasFrameworkOrOverlay) {
-      val why = buildList {
-        if (hasCriticalUidOrCore) add("sharedUserId/coreApp système")
-        if (hasFrameworkOrOverlay) add("framework/overlay")
-        if (hasCriticalRef) add("référencé dans permissions/fs-verity")
-      }.joinToString(", ")
-      return OsDisposition.CRITICAL_AOSP to "Chaîne de confiance AOSP ($why)"
-    }
-
-    // Separate GMS / Google Play / 3P prebuilts that do not gate AOSP boot
-    if (gmsCertDn || allGmsOrThirdPartyPkg) {
-      return OsDisposition.SKIP_GMS_3P to "GMS / application tierce préinstallée (non critique au boot AOSP)"
-    }
-
-    if (aospCertDn || members.any { it.inferredRole == "priv-app" }) {
-      return OsDisposition.CRITICAL_AOSP to "Groupe système AOSP / priv-app"
-    }
-
-    return OsDisposition.SKIP_GMS_3P to "Signature applicative non liée au socle AOSP"
+    return File(specs.first().originalPath, relPath).absolutePath
   }
 
   internal fun resolveSidecarOwner(
@@ -1187,7 +1503,6 @@ object OsSignProEngine {
           }
         if (directMatch != null) return directMatch
 
-        // Also handle framework/oat/arm64/boot-<name>.art or <name>.odex
         val strippedBootStem = stem.removePrefix("boot-")
         return binaryRelPaths.firstOrNull { bin ->
           bin.startsWith("$ownerBaseDir/") &&
@@ -1196,7 +1511,6 @@ object OsSignProEngine {
         }
       }
 
-      // Handle framework/<arch>/boot-framework.art or sibling sidecars
       val parentDir = norm.substringBeforeLast('/', "")
       val grandParentDir = parentDir.substringBeforeLast('/', "")
       val strippedStem = stem.removePrefix("boot-")
@@ -1242,6 +1556,32 @@ object OsSignProEngine {
   ): List<OsPermissionReference> {
     val results = mutableListOf<OsPermissionReference>()
     val ext = file.extension.lowercase()
+
+    if (file.name.equals("otacerts.zip", ignoreCase = true)) {
+      runCatching {
+        ZipFile(file).use { zip ->
+          for (entry in zip.entries().asSequence()) {
+            if (entry.isDirectory) continue
+            val bytes = zip.getInputStream(entry).use { it.readBytes() }
+            val cert = runCatching { CryptoSupport.parseX509Certificate(bytes) }.getOrNull() ?: continue
+            val details = CryptoSupport.extractCertificateDetails(cert)
+            val sha = details.fingerprints.sha256
+            knownCertsBySha256.putIfAbsent(sha, details)
+            results +=
+              OsPermissionReference(
+                relativePath = relativePath,
+                absolutePath = file.absolutePath,
+                format = OsReferenceFormat.OTA_CERTS_ZIP,
+                matchedSignerSha256 = sha,
+                occurrences = 1,
+                previewSnippet = "otacerts.zip:${entry.name}",
+                writableUpdateSupported = true,
+              )
+          }
+        }
+      }
+      return results
+    }
 
     if (ext == "der" || ext == "crt" || ext == "cer") {
       val parsed = runCatching { CryptoSupport.parseX509Certificate(file.readBytes()) }.getOrNull()

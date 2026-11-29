@@ -29,7 +29,9 @@ import kotlinx.serialization.Serializable
 import com.hephaistos.appsign.core.model.OsDisposition
 import com.hephaistos.appsign.core.model.OsProLogEntry
 import com.hephaistos.appsign.core.model.OsProLogLevel
+import com.hephaistos.appsign.core.model.OsProSourceMode
 import com.hephaistos.appsign.core.ossign.OsSignProEngine
+import com.hephaistos.appsign.core.ossign.PartitionRootSpec
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
@@ -51,7 +53,9 @@ data class OsSignUiState(
 )
 
 data class OsSignProUiState(
+  val sourceMode: OsProSourceMode = OsProSourceMode.GSI_UNIFIED,
   val targetDirPath: String = "",
+  val partitionPaths: List<String> = emptyList(),
   val viaRoot: Boolean = false,
   val isRunning: Boolean = false,
   val progressLabel: String = "",
@@ -362,30 +366,106 @@ class OsSignAndProCoordinator(
 
   // --- OS SIGN PRO ---
 
+  private fun buildUniquePartitionTags(paths: List<String>): List<Pair<String, String>> {
+    val used = mutableMapOf<String, Int>()
+    return paths.map { raw ->
+      val clean = raw.trim().trimEnd('/').ifBlank { "/" }
+      val base = File(clean).name.replace(Regex("[^a-zA-Z0-9._-]+"), "_").ifBlank { "part" }
+      val count = (used[base] ?: 0) + 1
+      used[base] = count
+      val tag = if (count == 1) base else "${base}_$count"
+      tag to clean
+    }
+  }
+
+  private suspend fun resolveEffectiveViaRootForPaths(
+    paths: List<String>,
+    requestedViaRoot: Boolean,
+  ): Boolean {
+    if (requestedViaRoot) return true
+    val cleanPaths = paths.map { it.trim() }.filter { it.isNotBlank() }
+    if (cleanPaths.isNotEmpty() && cleanPaths.all { p -> File(p).let { it.exists() && it.isDirectory && it.canRead() } }) {
+      return false
+    }
+    val probe = RootBridge.probeRootAccess()
+    if (probe.available) {
+      return true
+    }
+    val missing = cleanPaths.firstOrNull { p -> !File(p).let { it.exists() && it.isDirectory && it.canRead() } } ?: ""
+    throw IllegalArgumentException(
+      "Directory not found or inaccessible ($missing). If this path is under /data or system partitions, enable Root (su) in Settings."
+    )
+  }
+
   suspend fun runOsProVerify(
+    sourceMode: OsProSourceMode,
     targetDirPath: String,
+    partitionPaths: List<String>,
     viaRoot: Boolean,
     onResolvedRootMode: (Boolean) -> Unit = {},
     onLog: (OsProLogEntry) -> Unit = {},
     onProgress: (Int, String) -> Unit,
   ): OsSignInspectionReport {
-    val effectiveViaRoot = resolveEffectiveViaRoot(targetDirPath, viaRoot)
+    val rawSelectedPaths =
+      when (sourceMode) {
+        OsProSourceMode.GSI_UNIFIED -> listOf(targetDirPath.trim()).filter { it.isNotBlank() }
+        OsProSourceMode.MULTI_PARTITION ->
+          partitionPaths.map { it.trim() }.filter { it.isNotBlank() }.distinct().ifEmpty {
+            listOf(targetDirPath.trim()).filter { it.isNotBlank() }
+          }
+      }
+    if (rawSelectedPaths.isEmpty()) {
+      throw IllegalArgumentException("Aucun répertoire ou partition sélectionné.")
+    }
+
+    val effectiveViaRoot = resolveEffectiveViaRootForPaths(rawSelectedPaths, viaRoot)
     onResolvedRootMode(effectiveViaRoot)
+
+    val taggedRoots: List<Pair<String, String>> =
+      when (sourceMode) {
+        OsProSourceMode.GSI_UNIFIED -> {
+          val mainPath = rawSelectedPaths.first()
+          if (effectiveViaRoot) {
+            RootBridge.discoverGsiPartitionsViaRoot(mainPath)
+          } else {
+            val local = OsSignProEngine.discoverLocalGsiPartitions(File(mainPath))
+            if (local.isNotEmpty()) local.map { it.partitionTag to it.originalPath }
+            else buildUniquePartitionTags(listOf(mainPath))
+          }
+        }
+        OsProSourceMode.MULTI_PARTITION -> buildUniquePartitionTags(rawSelectedPaths)
+      }
+
+    val displayLabel =
+      if (taggedRoots.size > 1) taggedRoots.joinToString(" + ") { it.second }
+      else taggedRoots.first().second
+
+    if (taggedRoots.size > 1) {
+      onLog(
+        OsProLogEntry(
+          id = System.nanoTime(),
+          timestamp = LocalTime.now().format(logTimeFmt),
+          level = OsProLogLevel.ANALYZE,
+          message =
+            "Mode ${sourceMode.name} : ${taggedRoots.size} partitions liées (${taggedRoots.joinToString(", ") { it.first }})",
+        )
+      )
+    }
 
     var extraSymlinks = 0
     var remoteSidecars = emptyList<String>()
-    val scanRoot =
+    val partitionSpecs: List<PartitionRootSpec> =
       if (effectiveViaRoot) {
         onLog(
           OsProLogEntry(
             id = System.nanoTime(),
             timestamp = LocalTime.now().format(logTimeFmt),
             level = OsProLogLevel.INFO,
-            message = "Staging Root (su global mount namespace) pour $targetDirPath...",
+            message = "Staging Root (su global mount namespace) sur ${taggedRoots.size} racine(s)...",
           )
         )
-        onProgress(0, "Root staging ($targetDirPath)...")
-        val stageRes = RootBridge.stageDirectoryTreeViaRoot(targetDirPath, osProStagingDir)
+        onProgress(0, "Root staging (${taggedRoots.joinToString("+") { it.first }})...")
+        val stageRes = RootBridge.stageMultiRootsViaRoot(taggedRoots, osProStagingDir)
         extraSymlinks = stageRes.symlinksIgnoredCount
         remoteSidecars = stageRes.sidecarRelativePaths
         onLog(
@@ -396,16 +476,30 @@ class OsSignAndProCoordinator(
             message = "Staging terminé : ${stageRes.stagedCount} fichiers copiés, ${stageRes.sidecarRelativePaths.size} sidecars, $extraSymlinks symlinks ignorés.",
           )
         )
-        osProStagingDir
+        val multiRoot = taggedRoots.size > 1
+        taggedRoots.map { (tag, remotePath) ->
+          PartitionRootSpec(
+            partitionTag = tag,
+            scanDir = if (multiRoot) File(osProStagingDir, tag) else osProStagingDir,
+            originalPath = remotePath,
+          )
+        }
       } else {
-        File(targetDirPath)
+        taggedRoots.map { (tag, localPath) ->
+          PartitionRootSpec(
+            partitionTag = tag,
+            scanDir = File(localPath),
+            originalPath = localPath,
+          )
+        }
       }
 
     val report =
       withContext(Dispatchers.IO) {
-        OsSignProEngine.analyzeDirectoryPro(
-          rootDir = scanRoot,
-          displayRootPath = targetDirPath,
+        OsSignProEngine.analyzeRootsPro(
+          partitionSpecs = partitionSpecs,
+          sourceMode = sourceMode,
+          displayRootLabel = displayLabel,
           extraSymlinksIgnored = extraSymlinks,
           remoteSidecarRelativePaths = remoteSidecars,
           onLog = onLog,
@@ -415,18 +509,20 @@ class OsSignAndProCoordinator(
 
     historyRepo.logOperation(
       operationType = "OS_PRO_VERIFY",
-      fileNames = File(targetDirPath).name.ifBlank { targetDirPath },
+      fileNames = taggedRoots.joinToString("+") { it.first },
       keyAlias = "${report.groups.count { it.disposition == OsDisposition.CRITICAL_AOSP }}/${report.groups.size} AOSP",
       status = "SUCCESS",
       detailsSummary =
-        "Signed=${report.signedArtifactsCount}, Sidecars=${report.sidecarItems.size}, Symlinks=${report.symlinksIgnoredCount}",
+        "Mode=${sourceMode.name}, Partitions=${taggedRoots.size}, Signed=${report.signedArtifactsCount}, Sidecars=${report.sidecarItems.size}, Symlinks=${report.symlinksIgnoredCount}",
       reportJson = ReportFormatters.osSignInspectionToText(report).take(8_192),
     )
     return report
   }
 
   suspend fun runOsProResign(
+    sourceMode: OsProSourceMode,
     targetDirPath: String,
+    partitionPaths: List<String>,
     viaRoot: Boolean,
     existingInspection: OsSignInspectionReport?,
     selectedGroupIds: Set<String>,
@@ -440,14 +536,33 @@ class OsSignAndProCoordinator(
     onLog: (OsProLogEntry) -> Unit = {},
     onProgress: (Int, Int, String) -> Unit,
   ): OsSignResignReport {
-    val effectiveViaRoot = resolveEffectiveViaRoot(targetDirPath, viaRoot)
+    val rawSelectedPaths =
+      when (sourceMode) {
+        OsProSourceMode.GSI_UNIFIED -> listOf(targetDirPath.trim()).filter { it.isNotBlank() }
+        OsProSourceMode.MULTI_PARTITION ->
+          partitionPaths.map { it.trim() }.filter { it.isNotBlank() }.distinct().ifEmpty {
+            listOf(targetDirPath.trim()).filter { it.isNotBlank() }
+          }
+      }
+    val effectiveViaRoot = resolveEffectiveViaRootForPaths(rawSelectedPaths, viaRoot)
     onResolvedRootMode(effectiveViaRoot)
 
     val inspection =
-      if (existingInspection != null && (!effectiveViaRoot || osProStagingDir.exists())) {
+      if (
+        existingInspection != null &&
+          existingInspection.sourceMode == sourceMode &&
+          (!effectiveViaRoot || osProStagingDir.exists())
+      ) {
         existingInspection
       } else {
-        runOsProVerify(targetDirPath, effectiveViaRoot, onResolvedRootMode, onLog) { count, label ->
+        runOsProVerify(
+          sourceMode = sourceMode,
+          targetDirPath = targetDirPath,
+          partitionPaths = partitionPaths,
+          viaRoot = effectiveViaRoot,
+          onResolvedRootMode = onResolvedRootMode,
+          onLog = onLog,
+        ) { count, label ->
           onProgress(count, 0, label)
         }
       }
@@ -502,6 +617,11 @@ class OsSignAndProCoordinator(
       keyRepo.registerContainer(container)
     }
 
+    val partitionRootsForWriteback =
+      buildUniquePartitionTags(
+        inspection.partitionRoots.ifEmpty { rawSelectedPaths }
+      )
+
     val finalManifest =
       if (effectiveViaRoot) {
         val changedRelPaths =
@@ -512,13 +632,13 @@ class OsSignAndProCoordinator(
             id = System.nanoTime(),
             timestamp = LocalTime.now().format(logTimeFmt),
             level = OsProLogLevel.INFO,
-            message = "Application Root sur place : ${changedRelPaths.size} fichier(s) modifié(s), ${rawReport.removedSidecarPaths.size} sidecar(s) à supprimer...",
+            message = "Application Root sur place (${partitionRootsForWriteback.size} partition(s)) : ${changedRelPaths.size} fichier(s) modifié(s), ${rawReport.removedSidecarPaths.size} sidecar(s) à supprimer...",
           )
         )
         val rootManifest =
-          RootBridge.applyStagedFilesInPlaceViaRoot(
+          RootBridge.applyStagedRootsInPlaceViaRoot(
             stagedRoot = osProStagingDir,
-            remoteRootDir = File(targetDirPath),
+            partitionRoots = partitionRootsForWriteback,
             relativePaths = changedRelPaths,
             createBackups = createBackups,
             sidecarRelativePathsToRemove = rawReport.removedSidecarPaths,
@@ -539,7 +659,7 @@ class OsSignAndProCoordinator(
 
     val finalReport =
       rawReport.copy(
-        rootDirectory = targetDirPath,
+        rootDirectory = inspection.rootDirectory,
         backupManifest = finalManifest,
       )
 
@@ -549,11 +669,11 @@ class OsSignAndProCoordinator(
 
     historyRepo.logOperation(
       operationType = "OS_SIGN_PRO",
-      fileNames = File(targetDirPath).name.ifBlank { targetDirPath },
+      fileNames = partitionRootsForWriteback.joinToString("+") { it.first },
       keyAlias = strategy.name,
       status = if (finalReport.totalFailed == 0 && finalReport.coherenceReport?.passed != false) "SUCCESS" else "WARNING",
       detailsSummary =
-        "Resigned=${finalReport.totalSucceeded}/${finalReport.totalResigned}, Refs=${finalReport.totalReferencesUpdated}, SidecarsRemoved=${finalReport.removedSidecarPaths.size}",
+        "Mode=${sourceMode.name}, Resigned=${finalReport.totalSucceeded}/${finalReport.totalResigned}, Refs=${finalReport.totalReferencesUpdated}, SidecarsRemoved=${finalReport.removedSidecarPaths.size}",
       reportJson = ReportFormatters.osSignResignToText(finalReport).take(8_192),
     )
     return finalReport

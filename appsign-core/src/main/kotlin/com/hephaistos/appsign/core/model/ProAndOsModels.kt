@@ -95,6 +95,7 @@ enum class OsReferenceFormat {
   SHA1_FINGERPRINT,
   APEX_PUBKEY_ENTRY,
   STANDALONE_CERT_FILE,
+  OTA_CERTS_ZIP,
 }
 
 @Serializable
@@ -102,6 +103,12 @@ enum class OsResignKeyStrategy {
   CREATE_WITH_IDENTITIES,
   USE_EXISTING_KEYS,
   CLONE_DETECTED_KEYS,
+}
+
+@Serializable
+enum class OsProSourceMode {
+  GSI_UNIFIED,
+  MULTI_PARTITION,
 }
 
 @Serializable
@@ -179,6 +186,10 @@ data class OsScannedArtifact(
   val sharedUserId: String? = null,
   val coreApp: Boolean = false,
   val disposition: OsDisposition = OsDisposition.CRITICAL_AOSP,
+  val partitionTag: String = "",
+  val declaredSignaturePermissions: List<String> = emptyList(),
+  val requestedPermissions: List<String> = emptyList(),
+  val overlayTargetPackage: String? = null,
 )
 
 @Serializable
@@ -209,6 +220,8 @@ data class OsSignatureGroup(
   val dispositionReason: String = "",
   val samplePackages: List<String> = emptyList(),
   val sharedUserIds: List<String> = emptyList(),
+  val partitions: List<String> = emptyList(),
+  val trustEdges: List<String> = emptyList(),
 )
 
 @Serializable
@@ -227,6 +240,8 @@ data class OsSignInspectionReport(
   val warnings: List<String> = emptyList(),
   val sidecarItems: List<OsSidecarItem> = emptyList(),
   val coherenceHints: List<String> = emptyList(),
+  val sourceMode: OsProSourceMode = OsProSourceMode.GSI_UNIFIED,
+  val partitionRoots: List<String> = emptyList(),
 )
 
 @Serializable
@@ -242,6 +257,7 @@ data class OsBackupManifest(
   val rootDirectory: String,
   val createdAtIso: String,
   val entries: List<OsBackupEntry>,
+  val rootDirectories: List<String> = emptyList(),
 )
 
 @Serializable

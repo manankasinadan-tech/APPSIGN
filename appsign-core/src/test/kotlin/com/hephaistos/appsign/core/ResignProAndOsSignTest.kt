@@ -3,6 +3,7 @@ package com.hephaistos.appsign.core
 import com.hephaistos.appsign.core.apk.ApkSignerEngine
 import com.hephaistos.appsign.core.apk.ApkVerifierEngine
 import com.hephaistos.appsign.core.apk.JarSignerEngine
+import com.hephaistos.appsign.core.apk.PureJvmZipAligner
 import com.hephaistos.appsign.core.ask.AskKeyManager
 import com.hephaistos.appsign.core.crypto.CryptoSupport
 import com.hephaistos.appsign.core.model.AskMode
@@ -12,6 +13,7 @@ import com.hephaistos.appsign.core.model.IdentityInput
 import com.hephaistos.appsign.core.model.KeyAlgorithm
 import com.hephaistos.appsign.core.model.OsDisposition
 import com.hephaistos.appsign.core.model.OsProLogEntry
+import com.hephaistos.appsign.core.model.OsProSourceMode
 import com.hephaistos.appsign.core.model.OsReferenceFormat
 import com.hephaistos.appsign.core.model.OsResignKeyStrategy
 import com.hephaistos.appsign.core.model.OsSidecarKind
@@ -22,7 +24,10 @@ import com.hephaistos.appsign.core.ossign.OsResignPlan
 import com.hephaistos.appsign.core.ossign.OsSignAnalyzerEngine
 import com.hephaistos.appsign.core.ossign.OsSignProEngine
 import com.hephaistos.appsign.core.ossign.OsSignResignEngine
+import com.hephaistos.appsign.core.ossign.PartitionRootSpec
 import com.hephaistos.appsign.core.pro.ResignProEngine
+import java.util.zip.CRC32
+import java.util.zip.ZipFile
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
@@ -803,6 +808,192 @@ class ResignProAndOsSignTest {
       assertTrue(sysVdex.exists())
       assertTrue(sysFsv.exists())
       assertEquals(CryptoSupport.certificateFingerprints(platKey.certificate).sha256, CryptoSupport.certificateFingerprints(CryptoSupport.parseX509Certificate(fsverityDer.readBytes())).sha256)
+    } finally {
+      tmpDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `lossless zip alignment preserves STORED 16KB so and uncompressed resources arsc across ApkSignerEngine`() {
+    val tmpDir = Files.createTempDirectory("zip_lossless_test_").toFile()
+    try {
+      val key = AskKeyManager.unlockAsk(
+        AskKeyManager.createAsk(CreateAskOptions(alias = "align-test", algorithm = KeyAlgorithm.RSA_2048, commonName = "Align")),
+        null,
+      )
+      val inputApk = File(tmpDir, "unaligned_native.apk")
+      val resBytes = byteArrayOf(0x02, 0x00, 0x0C, 0x00, 1, 2, 3, 4)
+      val soBytes = ByteArray(1024) { (it % 127).toByte() }
+      ZipOutputStream(FileOutputStream(inputApk)).use { zos ->
+        zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+        zos.write(buildBinaryManifestWithMeta(34, "com.example.aligned"))
+        zos.closeEntry()
+
+        val resEntry = ZipEntry("resources.arsc").apply {
+          method = ZipEntry.STORED
+          size = resBytes.size.toLong()
+          compressedSize = resBytes.size.toLong()
+          crc = CRC32().apply { update(resBytes) }.value
+        }
+        zos.putNextEntry(resEntry)
+        zos.write(resBytes)
+        zos.closeEntry()
+
+        val soEntry = ZipEntry("lib/arm64-v8a/libnative.so").apply {
+          method = ZipEntry.STORED
+          size = soBytes.size.toLong()
+          compressedSize = soBytes.size.toLong()
+          crc = CRC32().apply { update(soBytes) }.value
+        }
+        zos.putNextEntry(soEntry)
+        zos.write(soBytes)
+        zos.closeEntry()
+
+        zos.putNextEntry(ZipEntry("classes.dex"))
+        zos.write("dex\n035\u0000aligned".toByteArray(Charsets.UTF_8))
+        zos.closeEntry()
+      }
+
+      val alignedOnly = File(tmpDir, "aligned_16k.apk")
+      PureJvmZipAligner.align(inputApk, alignedOnly, minSoAlignment = 16384)
+      val alignedProf = PureJvmZipAligner.inspectZipProfile(alignedOnly)
+      assertTrue(alignedProf.validZip)
+      assertTrue(alignedProf.allStoredAligned)
+      assertTrue(alignedProf.resourcesArscStored && alignedProf.resourcesArscAligned)
+      assertTrue(alignedProf.soAllAligned4k)
+      assertTrue(alignedProf.soAllAligned16k)
+
+      val signedOut = File(tmpDir, "signed_16k.apk")
+      val res = ApkSignerEngine.resignWithSigners(
+        inputApk = alignedOnly,
+        outputApk = signedOut,
+        signers = listOf(key),
+        options = SigningOptions(enableV1 = true, enableV2 = true, enableV3 = true, minSdkVersion = 34),
+      )
+      assertTrue("Signing failed: ${res.errorMessage}", res.success)
+
+      val (parityOk, parityErr) = PureJvmZipAligner.verifyZipParity(alignedOnly, signedOut)
+      assertTrue("ZIP parity failed: $parityErr", parityOk)
+
+      val signedProf = PureJvmZipAligner.inspectZipProfile(signedOut)
+      assertTrue(signedProf.resourcesArscStored && signedProf.resourcesArscAligned)
+      assertTrue(signedProf.soAllAligned4k)
+      assertTrue(signedProf.soAllAligned16k)
+    } finally {
+      tmpDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `osSignPro unified GSI and multi-partition dynamic trust graph detects custom systemui and launcher without hardcoded heuristics`() {
+    val tmpDir = Files.createTempDirectory("ossign_pro_gsi_graph_").toFile()
+    try {
+      val platKey = AskKeyManager.unlockAsk(
+        AskKeyManager.createAsk(CreateAskOptions(alias = "rom-plat", algorithm = KeyAlgorithm.RSA_2048, commonName = "Axion Platform")),
+        null,
+      )
+      val customUiKey = AskKeyManager.unlockAsk(
+        AskKeyManager.createAsk(CreateAskOptions(alias = "rom-sysui", algorithm = KeyAlgorithm.RSA_2048, commonName = "Axion UI")),
+        null,
+      )
+      val leafAppKey = AskKeyManager.unlockAsk(
+        AskKeyManager.createAsk(CreateAskOptions(alias = "third-party", algorithm = KeyAlgorithm.RSA_2048, commonName = "Third Party Leaf")),
+        null,
+      )
+
+      val gsiRoot = File(tmpDir, "AxionOS-GSI")
+      val sysDir = File(gsiRoot, "system").apply { mkdirs() }
+      val sysExtDir = File(gsiRoot, "system_ext").apply { mkdirs() }
+      val productDir = File(gsiRoot, "product").apply { mkdirs() }
+
+      // 1. framework-res.apk inside system -> core anchor "android" + android.uid.system
+      val fwRes = File(sysDir, "framework/framework-res.apk")
+      val fwSrc = File(tmpDir, "src_fw.apk").also { createRichApk(it, 34, "android", "android.uid.system") }
+      assertTrue(ApkSignerEngine.resign(fwSrc, fwRes, platKey, SigningOptions(enableV1 = true, enableV2 = true, enableV3 = true, minSdkVersion = 34)).success)
+
+      // 2. Custom ROM SystemUI in system_ext (non-AOSP package name!) sharing customUiKey + referenced in system_ext mac_permissions.xml
+      val sysUi = File(sysExtDir, "priv-app/AxionSystemUI/AxionSystemUI.apk")
+      val uiSrc = File(tmpDir, "src_axion_ui.apk").also { createRichApk(it, 34, "org.axion.customui", "android.uid.systemui") }
+      assertTrue(ApkSignerEngine.resign(uiSrc, sysUi, customUiKey, SigningOptions(enableV1 = false, enableV2 = true, enableV3 = true, minSdkVersion = 34)).success)
+
+      // 3. Custom Launcher in product sharing the EXACT SAME customUiKey as AxionSystemUI
+      val launcher = File(productDir, "priv-app/AxionLauncher/AxionLauncher.apk")
+      val launcherSrc = File(tmpDir, "src_launcher.apk").also { createRichApk(it, 34, "org.axion.launcher", null) }
+      assertTrue(ApkSignerEngine.resign(launcherSrc, launcher, customUiKey, SigningOptions(enableV1 = false, enableV2 = true, enableV3 = true, minSdkVersion = 34)).success)
+
+      // 4. Isolated leaf app in product with its own key & no XML/framework edge -> dynamically skipped
+      val leafApp = File(productDir, "app/PrebuiltBrowser/PrebuiltBrowser.apk")
+      val leafSrc = File(tmpDir, "src_leaf.apk").also { createRichApk(it, 34, "org.external.browser", null) }
+      assertTrue(ApkSignerEngine.resign(leafSrc, leafApp, leafAppKey, SigningOptions(enableV1 = false, enableV2 = true, enableV3 = true, minSdkVersion = 34)).success)
+      val leafOrigBytes = leafApp.readBytes()
+
+      // 5. otacerts.zip inside system/etc/security containing platform cert + mac_permissions in system_ext
+      val otaZip = File(sysDir, "etc/security/otacerts.zip").apply { parentFile.mkdirs() }
+      ZipOutputStream(FileOutputStream(otaZip)).use { zos ->
+        zos.putNextEntry(ZipEntry("releasekey.x509.pem"))
+        zos.write(CryptoSupport.toPem("CERTIFICATE", platKey.certificate.encoded).toByteArray(Charsets.UTF_8))
+        zos.closeEntry()
+      }
+      val uiHex = CryptoSupport.encodeCertHexDer(customUiKey.certificate, uppercase = true)
+      val sysExtMac = File(sysExtDir, "etc/selinux/system_ext_mac_permissions.xml").apply { parentFile.mkdirs() }
+      sysExtMac.writeText("""<policy><signer signature="$uiHex"><seinfo value="systemui"/></signer></policy>""")
+
+      // Auto-discovery from selecting ONLY ".../system" finds system + system_ext + product!
+      val inspection = OsSignProEngine.analyzeDirectoryPro(rootDir = sysDir)
+      assertEquals(3, inspection.partitionRoots.size)
+      assertEquals(3, inspection.groups.size)
+
+      val platGroup = inspection.groups.first { it.artifacts.any { a -> a.packageName == "android" } }
+      val uiGroup = inspection.groups.first { it.artifacts.any { a -> a.packageName == "org.axion.customui" } }
+      val leafGroup = inspection.groups.first { it.artifacts.any { a -> a.packageName == "org.external.browser" } }
+
+      assertEquals(OsDisposition.CRITICAL_AOSP, platGroup.disposition)
+      assertEquals(OsDisposition.CRITICAL_AOSP, uiGroup.disposition)
+      // Same key across AxionSystemUI (system_ext) & AxionLauncher (product) kept together in uiGroup!
+      assertEquals(2, uiGroup.artifacts.size)
+      assertTrue(uiGroup.partitions.containsAll(listOf("system_ext", "product")))
+      assertEquals(OsDisposition.SKIP_GMS_3P, leafGroup.disposition)
+
+      // Execute PRO resign via Multi-Partition mode explicitly as well
+      val multiInspection = OsSignProEngine.analyzeRootsPro(
+        partitionSpecs = listOf(
+          PartitionRootSpec("system", sysDir, sysDir.absolutePath),
+          PartitionRootSpec("system_ext", sysExtDir, sysExtDir.absolutePath),
+          PartitionRootSpec("product", productDir, productDir.absolutePath),
+        ),
+        sourceMode = OsProSourceMode.MULTI_PARTITION,
+        displayRootLabel = "system + system_ext + product",
+      )
+      val selectedCriticalIds =
+        multiInspection.groups.filter { it.disposition == OsDisposition.CRITICAL_AOSP }.map { it.groupId }.toSet()
+
+      val resignReport = OsSignProEngine.executeResignPro(
+        inspection = multiInspection,
+        selectedGroupIds = selectedCriticalIds,
+        plan = OsResignPlan(strategy = OsResignKeyStrategy.CLONE_DETECTED_KEYS, createBackups = true),
+        askOutputDir = File(tmpDir, "ask_out"),
+      )
+
+      assertEquals(3, resignReport.totalSucceeded)
+      assertEquals(0, resignReport.totalFailed)
+      assertTrue(resignReport.coherenceReport?.passed == true)
+
+      // AxionSystemUI and AxionLauncher MUST share the exact same replacement SHA-256!
+      val newUiSha = ApkVerifierEngine.verify(sysUi, minSdkOverride = 34).allUniqueSigners.first().fingerprints.sha256
+      val newLauncherSha = ApkVerifierEngine.verify(launcher, minSdkOverride = 34).allUniqueSigners.first().fingerprints.sha256
+      assertEquals(newUiSha, newLauncherSha)
+
+      // otacerts.zip MUST be updated to the new platform certificate!
+      val newPlatSha = ApkVerifierEngine.verify(fwRes, minSdkOverride = 34).allUniqueSigners.first().fingerprints.sha256
+      val otaCertSha = ZipFile(otaZip).use { zip ->
+        val e = zip.entries().nextElement()
+        val cert = CryptoSupport.parseX509Certificate(zip.getInputStream(e).readBytes())
+        CryptoSupport.certificateFingerprints(cert).sha256
+      }
+      assertEquals(newPlatSha, otaCertSha)
+
+      // Isolated leaf app remained byte-for-byte untouched!
+      assertTrue(leafOrigBytes.contentEquals(leafApp.readBytes()))
     } finally {
       tmpDir.deleteRecursively()
     }

@@ -216,6 +216,15 @@ data class AppsignStrings(
   val osProCoherenceTitle: String,
   val osProAskArchiveTitle: String,
   val osProGroupIncludeToggle: String,
+  val osProModeGsiLabel: String,
+  val osProModeMultiLabel: String,
+  val osProModeGsiHint: String,
+  val osProModeMultiHint: String,
+  val osProAddPartitionBtn: String,
+  val osProNoPartitionsHint: String,
+  val osProPartitionsFoundLabel: String,
+  val osProTrustLinksLabel: String,
+  val osProRemovePartitionDesc: String,
 )
 
 val LocalAppsignStrings = staticCompositionLocalOf { englishStrings() }
@@ -429,6 +438,15 @@ fun frenchStrings(): AppsignStrings =
     osProCoherenceTitle = "Audit de cohérence post-resignature",
     osProAskArchiveTitle = "Clés .ask complètes archivées",
     osProGroupIncludeToggle = "Resigner ce groupe",
+    osProModeGsiLabel = "Mode GSI (unifié)",
+    osProModeMultiLabel = "Multi-Partitions",
+    osProModeGsiHint = "Détecte automatiquement system, system_ext, product, vendor et odm frères (sans symlinks).",
+    osProModeMultiHint = "Sélectionnez plusieurs dossiers de partitions déballées indépendamment (/system, /system_ext, /product, /vendor…).",
+    osProAddPartitionBtn = "Ajouter une partition",
+    osProNoPartitionsHint = "Ajoutez au moins un dossier de partition via l'explorateur ou le champ ci-dessus.",
+    osProPartitionsFoundLabel = "Partitions liées analysées",
+    osProTrustLinksLabel = "Graphe dynamique",
+    osProRemovePartitionDesc = "Retirer cette partition",
   )
 
 fun englishStrings(): AppsignStrings =
@@ -634,6 +652,15 @@ fun englishStrings(): AppsignStrings =
     osProCoherenceTitle = "Post-Resign Coherence Audit",
     osProAskArchiveTitle = "Archived Complete .ask Keys",
     osProGroupIncludeToggle = "Resign this group",
+    osProModeGsiLabel = "GSI Mode (Unified)",
+    osProModeMultiLabel = "Multi-Partitions",
+    osProModeGsiHint = "Automatically discovers sibling real partitions (system, system_ext, product, vendor, odm) without following symlinks.",
+    osProModeMultiHint = "Add multiple independently unpacked partition directories (/system, /system_ext, /product, /vendor…).",
+    osProAddPartitionBtn = "Add Partition",
+    osProNoPartitionsHint = "Add at least one unpacked partition folder using the explorer or field above.",
+    osProPartitionsFoundLabel = "Linked Partitions Analyzed",
+    osProTrustLinksLabel = "Dynamic Trust Links",
+    osProRemovePartitionDesc = "Remove this partition",
   )
 
 private fun frenchDocSections(): List<DocSection> =

@@ -277,6 +277,9 @@ class ExampleRobolectricTest {
       composeTestRule.waitForIdle()
 
       composeTestRule.onNodeWithTag("ossign_pro_live_log_card").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("ossign_pro_mode_multi").performScrollTo().performClick()
+      composeTestRule.onNodeWithTag("ossign_pro_add_partition_button").performScrollTo().assertIsDisplayed()
+      composeTestRule.onNodeWithTag("ossign_pro_mode_gsi").performScrollTo().performClick()
       composeTestRule.onNodeWithTag("ossign_pro_path_input").performScrollTo().performTextReplacement(tmpDir.absolutePath)
       composeTestRule.onNodeWithTag("ossign_pro_verify_button").performScrollTo().performClick()
 
