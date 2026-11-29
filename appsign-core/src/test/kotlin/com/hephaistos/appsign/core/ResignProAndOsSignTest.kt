@@ -10,13 +10,17 @@ import com.hephaistos.appsign.core.model.CreateAskOptions
 import com.hephaistos.appsign.core.model.ExactKeySpec
 import com.hephaistos.appsign.core.model.IdentityInput
 import com.hephaistos.appsign.core.model.KeyAlgorithm
+import com.hephaistos.appsign.core.model.OsDisposition
+import com.hephaistos.appsign.core.model.OsProLogEntry
 import com.hephaistos.appsign.core.model.OsReferenceFormat
 import com.hephaistos.appsign.core.model.OsResignKeyStrategy
+import com.hephaistos.appsign.core.model.OsSidecarKind
 import com.hephaistos.appsign.core.model.OsTrustAction
 import com.hephaistos.appsign.core.model.SignatureSchemeVersion
 import com.hephaistos.appsign.core.model.SigningOptions
 import com.hephaistos.appsign.core.ossign.OsResignPlan
 import com.hephaistos.appsign.core.ossign.OsSignAnalyzerEngine
+import com.hephaistos.appsign.core.ossign.OsSignProEngine
 import com.hephaistos.appsign.core.ossign.OsSignResignEngine
 import com.hephaistos.appsign.core.pro.ResignProEngine
 import java.io.File
@@ -556,6 +560,249 @@ class ResignProAndOsSignTest {
       // SystemUI & Settings still share the same new platform key, distinct from MediaApp!
       assertEquals(uiPost.allUniqueSigners.first().fingerprints.sha256, setPost.allUniqueSigners.first().fingerprints.sha256)
       assertNotEquals(uiPost.allUniqueSigners.first().fingerprints.sha256, medPost.allUniqueSigners.first().fingerprints.sha256)
+    } finally {
+      tmpDir.deleteRecursively()
+    }
+  }
+
+  private fun buildBinaryManifestWithMeta(
+    minSdk: Int,
+    packageName: String,
+    sharedUserId: String? = null,
+  ): ByteArray {
+    fun utf16PoolEntry(s: String): ByteArray {
+      val chars = s.toCharArray()
+      val buf = java.nio.ByteBuffer.allocate(2 + chars.size * 2 + 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+      buf.putShort(chars.size.toShort())
+      for (c in chars) buf.putShort(c.code.toShort())
+      buf.putShort(0)
+      return buf.array()
+    }
+
+    val stringList = mutableListOf(
+      "minSdkVersion",                  // 0
+      "http://schemas.android.com/apk/res/android", // 1
+      "manifest",                       // 2
+      "uses-sdk",                       // 3
+      "package",                        // 4
+      packageName,                      // 5
+    )
+    if (sharedUserId != null) {
+      stringList += "sharedUserId"      // 6
+      stringList += sharedUserId        // 7
+    }
+    val encodedStrings = stringList.map { utf16PoolEntry(it) }
+    val offsets = IntArray(stringList.size)
+    var curOff = 0
+    for (i in encodedStrings.indices) {
+      offsets[i] = curOff
+      curOff += encodedStrings[i].size
+    }
+    val rawStringsLen = curOff
+    val paddedStringsLen = (rawStringsLen + 3) and 3.inv()
+    val spHeaderSize = 28
+    val stringsStart = spHeaderSize + stringList.size * 4
+    val spSize = stringsStart + paddedStringsLen
+    val spBuf = java.nio.ByteBuffer.allocate(spSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    spBuf.putShort(0x0001).putShort(spHeaderSize.toShort()).putInt(spSize)
+    spBuf.putInt(stringList.size).putInt(0).putInt(0).putInt(stringsStart).putInt(0)
+    for (o in offsets) spBuf.putInt(o)
+    for (b in encodedStrings) spBuf.put(b)
+    while (spBuf.position() < spSize) spBuf.put(0)
+
+    val resMapBuf = java.nio.ByteBuffer.allocate(12).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    resMapBuf.putShort(0x0180.toShort()).putShort(8).putInt(12).putInt(0x0101020c)
+
+    val manifestAttrCount = if (sharedUserId != null) 2 else 1
+    val manifestSize = 36 + manifestAttrCount * 20
+    val manifestStart = java.nio.ByteBuffer.allocate(manifestSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    manifestStart.putShort(0x0102).putShort(16).putInt(manifestSize).putInt(1).putInt(-1)
+    manifestStart.putInt(-1).putInt(2).putShort(20).putShort(20)
+    manifestStart.putShort(manifestAttrCount.toShort()).putShort(0).putShort(0).putShort(0)
+    // package attribute (no ns, TYPE_STRING=0x03)
+    manifestStart.putInt(-1).putInt(4).putInt(5).putShort(8).put(0).put(0x03).putInt(5)
+    if (sharedUserId != null) {
+      manifestStart.putInt(1).putInt(6).putInt(7).putShort(8).put(0).put(0x03).putInt(7)
+    }
+
+    val usesSdkSize = 36 + 20
+    val usesSdkStart = java.nio.ByteBuffer.allocate(usesSdkSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    usesSdkStart.putShort(0x0102).putShort(16).putInt(usesSdkSize).putInt(1).putInt(-1)
+    usesSdkStart.putInt(-1).putInt(3).putShort(20).putShort(20)
+    usesSdkStart.putShort(1).putShort(0).putShort(0).putShort(0)
+    usesSdkStart.putInt(1).putInt(0).putInt(-1).putShort(8).put(0).put(0x10).putInt(minSdk)
+
+    fun endElem(nameIdx: Int): ByteArray {
+      val b = java.nio.ByteBuffer.allocate(24).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+      b.putShort(0x0103).putShort(16).putInt(24).putInt(1).putInt(-1)
+      b.putInt(-1).putInt(nameIdx)
+      return b.array()
+    }
+
+    val chunks = listOf(
+      spBuf.array(),
+      resMapBuf.array(),
+      manifestStart.array(),
+      usesSdkStart.array(),
+      endElem(3),
+      endElem(2),
+    )
+    val totalSize = 8 + chunks.sumOf { it.size }
+    val out = java.nio.ByteBuffer.allocate(totalSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    out.putShort(0x0003).putShort(8).putInt(totalSize)
+    for (c in chunks) out.put(c)
+    return out.array()
+  }
+
+  private fun createRichApk(file: File, minSdk: Int, pkg: String, sharedUid: String? = null) {
+    file.parentFile?.mkdirs()
+    ZipOutputStream(FileOutputStream(file)).use { zos ->
+      zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+      zos.write(buildBinaryManifestWithMeta(minSdk, pkg, sharedUid))
+      zos.closeEntry()
+      zos.putNextEntry(ZipEntry("classes.dex"))
+      zos.write("dex\n035\u0000$pkg".toByteArray(Charsets.UTF_8))
+      zos.closeEntry()
+    }
+  }
+
+  private fun createLockedApex(file: File) {
+    file.parentFile?.mkdirs()
+    ZipOutputStream(FileOutputStream(file)).use { zos ->
+      zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+      zos.write(buildBinaryManifestWithMeta(33, "com.android.locked.apex"))
+      zos.closeEntry()
+      zos.putNextEntry(ZipEntry("apex_manifest.json"))
+      zos.write("""{"name":"com.android.locked.apex","version":1}""".toByteArray(Charsets.UTF_8))
+      zos.closeEntry()
+      zos.putNextEntry(ZipEntry("apex_pubkey"))
+      zos.write(byteArrayOf(0x01, 0x02, 0x03, 0x04))
+      zos.closeEntry()
+      zos.putNextEntry(ZipEntry("apex_payload.img"))
+      zos.write(byteArrayOf(0x05, 0x06, 0x07, 0x08))
+      zos.closeEntry()
+    }
+  }
+
+  @Test
+  fun `osSignPro smartly targets critical AOSP, skips GMS and locked APEX, cleans OAT and fsv_meta, updates fsverity, verifies coherence and archives ask`() {
+    val tmpDir = Files.createTempDirectory("ossign_pro_test_").toFile()
+    try {
+      val platKey = AskKeyManager.unlockAsk(
+        AskKeyManager.createAsk(CreateAskOptions(alias = "aosp-plat", algorithm = KeyAlgorithm.RSA_2048, commonName = "AOSP Plat")),
+        null,
+      )
+      val gmsKey = AskKeyManager.unlockAsk(
+        AskKeyManager.createAsk(CreateAskOptions(alias = "gms-orig", algorithm = KeyAlgorithm.RSA_2048, commonName = "Google GMS")),
+        null,
+      )
+      val apexKey = AskKeyManager.unlockAsk(
+        AskKeyManager.createAsk(CreateAskOptions(alias = "apex-orig", algorithm = KeyAlgorithm.RSA_4096, commonName = "ApexSigner")),
+        null,
+      )
+
+      val partDir = File(tmpDir, "system")
+      val sysUiApk = File(partDir, "priv-app/SystemUI/SystemUI.apk")
+      val sysSrc = File(tmpDir, "src_sysui.apk").also { createRichApk(it, 33, "com.android.systemui", "android.uid.systemui") }
+      assertTrue(ApkSignerEngine.resign(sysSrc, sysUiApk, platKey, SigningOptions(enableV1 = true, enableV2 = true, enableV3 = true, minSdkVersion = 33)).success)
+
+      val gmsApk = File(partDir, "product/priv-app/GmsCore/GmsCore.apk")
+      val gmsSrc = File(tmpDir, "src_gms.apk").also { createRichApk(it, 33, "com.google.android.gms", null) }
+      assertTrue(ApkSignerEngine.resign(gmsSrc, gmsApk, gmsKey, SigningOptions(enableV1 = false, enableV2 = true, enableV3 = true, minSdkVersion = 33)).success)
+      val gmsOrigBytes = gmsApk.readBytes()
+
+      val lockedApex = File(partDir, "apex/com.android.locked.apex")
+      val apexSrc = File(tmpDir, "src_apex.apex").also { createLockedApex(it) }
+      assertTrue(ApkSignerEngine.resign(apexSrc, lockedApex, apexKey, SigningOptions(enableV1 = false, enableV2 = true, enableV3 = true, minSdkVersion = 33)).success)
+      val apexOrigBytes = lockedApex.readBytes()
+
+      // Sidecars: OAT + fsv_meta for SystemUI AND for GmsCore (GmsCore sidecars must stay untouched!)
+      val sysOdex = File(partDir, "priv-app/SystemUI/oat/arm64/SystemUI.odex").apply { parentFile.mkdirs(); writeBytes(byteArrayOf(1, 2, 3)) }
+      val sysVdex = File(partDir, "priv-app/SystemUI/oat/arm64/SystemUI.vdex").apply { parentFile.mkdirs(); writeBytes(byteArrayOf(4, 5, 6)) }
+      val sysFsv = File(partDir, "priv-app/SystemUI/SystemUI.apk.fsv_meta").apply { writeBytes(byteArrayOf(7, 8, 9)) }
+      val gmsVdex = File(partDir, "product/priv-app/GmsCore/oat/arm64/GmsCore.vdex").apply { parentFile.mkdirs(); writeBytes(byteArrayOf(10, 11, 12)) }
+
+      // Permission XML + fs-verity DER cert
+      val platHex = CryptoSupport.encodeCertHexDer(platKey.certificate, uppercase = true)
+      val macXml = File(partDir, "etc/permissions/mac_permissions.xml").apply { parentFile.mkdirs() }
+      macXml.writeText("""<policy><signer signature="$platHex"><seinfo value="platform"/></signer></policy>""")
+      val fsverityDer = File(partDir, "etc/security/fsverity/platform.der").apply { parentFile.mkdirs() }
+      fsverityDer.writeBytes(platKey.certificate.encoded)
+
+      // Symlink must be ignored & left intact
+      val sym = File(partDir, "priv-app/SystemUI/SystemUI_link.apk").toPath()
+      Files.createSymbolicLink(sym, sysUiApk.toPath())
+
+      val logs = mutableListOf<OsProLogEntry>()
+      val inspection = OsSignProEngine.analyzeDirectoryPro(
+        rootDir = partDir,
+        onLog = { logs += it },
+      )
+
+      assertTrue(logs.isNotEmpty())
+      assertEquals(1, inspection.symlinksIgnoredCount)
+      assertEquals(3, inspection.groups.size)
+      val critGrp = inspection.groups.first { it.disposition == OsDisposition.CRITICAL_AOSP }
+      val gmsGrp = inspection.groups.first { it.disposition == OsDisposition.SKIP_GMS_3P }
+      val apexGrp = inspection.groups.first { it.disposition == OsDisposition.SKIP_LOCKED_APEX }
+      assertEquals(1, critGrp.artifacts.size)
+      assertEquals(1, gmsGrp.artifacts.size)
+      assertEquals(1, apexGrp.artifacts.size)
+      assertEquals("android.uid.systemui", critGrp.artifacts.first().sharedUserId)
+      assertTrue(inspection.sidecarItems.any { it.kind == OsSidecarKind.OAT_ARTIFACT && it.ownerArtifactRelPath == "priv-app/SystemUI/SystemUI.apk" })
+      assertTrue(inspection.sidecarItems.any { it.kind == OsSidecarKind.FSVERITY_META && it.ownerArtifactRelPath == "priv-app/SystemUI/SystemUI.apk" })
+
+      val askOut = File(tmpDir, "ask_internal")
+      val askArchive = File(tmpDir, "sdcard_archive/APPSIGN/KEY")
+      val resignReport = OsSignProEngine.executeResignPro(
+        inspection = inspection,
+        selectedGroupIds = setOf(critGrp.groupId),
+        plan = OsResignPlan(
+          strategy = OsResignKeyStrategy.CREATE_WITH_IDENTITIES,
+          identityPerGroup = mapOf(critGrp.groupId to IdentityInput(alias = "pro_plat", commonName = "Custom Pro OS")),
+          createBackups = true,
+        ),
+        askOutputDir = askOut,
+        publicAskArchiveDir = askArchive,
+        onLog = { logs += it },
+      )
+
+      assertEquals(1, resignReport.totalSucceeded)
+      assertEquals(0, resignReport.totalFailed)
+      assertEquals(2, resignReport.totalReferencesUpdated) // mac_permissions.xml + platform.der
+      assertEquals(1, resignReport.updatedFsVerityPaths.size)
+      assertEquals(3, resignReport.removedSidecarPaths.size) // odex + vdex + fsv_meta
+      assertNotNull(resignReport.coherenceReport)
+      assertTrue(resignReport.coherenceReport!!.passed)
+
+      // GMS APK, GMS vdex, and locked APEX remain byte-identical!
+      assertTrue(gmsOrigBytes.contentEquals(gmsApk.readBytes()))
+      assertTrue(apexOrigBytes.contentEquals(lockedApex.readBytes()))
+      assertTrue(gmsVdex.exists())
+      assertTrue(Files.isSymbolicLink(sym))
+
+      // Impacted SystemUI sidecars were deleted (backed up as .bak)
+      assertFalse(sysOdex.exists())
+      assertFalse(sysVdex.exists())
+      assertFalse(sysFsv.exists())
+
+      // Public /sdcard/APPSIGN/KEY archive contains full .ask container
+      assertTrue(askArchive.listFiles()?.any { it.extension == "ask" } == true)
+
+      // fs-verity DER was updated to new SystemUI certificate!
+      val newSysSha = ApkVerifierEngine.verify(sysUiApk).allUniqueSigners.first().fingerprints.sha256
+      val updatedDerCert = CryptoSupport.parseX509Certificate(fsverityDer.readBytes())
+      assertEquals(newSysSha, CryptoSupport.certificateFingerprints(updatedDerCert).sha256)
+
+      // Restore brings back EVERYTHING including deleted .odex/.vdex/.fsv_meta and original DER/XML/APK!
+      val manifest = resignReport.backupManifest!!
+      val (restoredCount, restoreErrs) = OsSignResignEngine.restoreFromBackups(manifest)
+      assertTrue(restoreErrs.isEmpty())
+      assertTrue(restoredCount >= 6)
+      assertTrue(sysOdex.exists())
+      assertTrue(sysVdex.exists())
+      assertTrue(sysFsv.exists())
+      assertEquals(CryptoSupport.certificateFingerprints(platKey.certificate).sha256, CryptoSupport.certificateFingerprints(CryptoSupport.parseX509Certificate(fsverityDer.readBytes())).sha256)
     } finally {
       tmpDir.deleteRecursively()
     }

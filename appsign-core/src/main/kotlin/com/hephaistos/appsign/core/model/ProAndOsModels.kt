@@ -105,6 +105,60 @@ enum class OsResignKeyStrategy {
 }
 
 @Serializable
+enum class OsDisposition {
+  CRITICAL_AOSP,
+  SKIP_GMS_3P,
+  SKIP_LOCKED_APEX,
+  PRESERVED_UNSIGNED,
+}
+
+@Serializable
+enum class OsSidecarKind {
+  OAT_ARTIFACT,
+  FSVERITY_META,
+}
+
+@Serializable
+data class OsSidecarItem(
+  val relativePath: String,
+  val absolutePath: String,
+  val kind: OsSidecarKind,
+  val ownerArtifactRelPath: String,
+)
+
+@Serializable
+enum class OsProLogLevel {
+  INFO,
+  ANALYZE,
+  SKIP,
+  OK,
+  WARN,
+  ERROR,
+}
+
+@Serializable
+data class OsProLogEntry(
+  val id: Long,
+  val timestamp: String,
+  val level: OsProLogLevel,
+  val message: String,
+)
+
+@Serializable
+data class OsCoherenceCheck(
+  val name: String,
+  val passed: Boolean,
+  val details: String,
+)
+
+@Serializable
+data class OsCoherenceReport(
+  val passed: Boolean,
+  val checks: List<OsCoherenceCheck>,
+  val summary: String,
+)
+
+@Serializable
 data class OsScannedArtifact(
   val relativePath: String,
   val absolutePath: String,
@@ -121,6 +175,10 @@ data class OsScannedArtifact(
   val apkReport: ApkVerificationReport? = null,
   val apexHasEmbeddedPubKey: Boolean = false,
   val apexPayloadWarning: String? = null,
+  val packageName: String? = null,
+  val sharedUserId: String? = null,
+  val coreApp: Boolean = false,
+  val disposition: OsDisposition = OsDisposition.CRITICAL_AOSP,
 )
 
 @Serializable
@@ -147,6 +205,10 @@ data class OsSignatureGroup(
   val hasMultipleSignersInMembers: Boolean = false,
   val hasKeyRotationInMembers: Boolean = false,
   val validityDays: Long = 365L * 25L,
+  val disposition: OsDisposition = OsDisposition.CRITICAL_AOSP,
+  val dispositionReason: String = "",
+  val samplePackages: List<String> = emptyList(),
+  val sharedUserIds: List<String> = emptyList(),
 )
 
 @Serializable
@@ -163,13 +225,15 @@ data class OsSignInspectionReport(
   val allPermissionReferences: List<OsPermissionReference>,
   val trustChainSummary: List<String>,
   val warnings: List<String> = emptyList(),
+  val sidecarItems: List<OsSidecarItem> = emptyList(),
+  val coherenceHints: List<String> = emptyList(),
 )
 
 @Serializable
 data class OsBackupEntry(
   val originalPath: String,
   val backupPath: String,
-  val kind: String, // "BINARY" or "REFERENCE"
+  val kind: String, // "BINARY", "REFERENCE", "ROOT_FILE", or "DELETED_BACKUP"
 )
 
 @Serializable
@@ -209,4 +273,8 @@ data class OsSignResignReport(
   val outcomes: List<OsArtifactResignOutcome>,
   val backupManifest: OsBackupManifest? = null,
   val warnings: List<String> = emptyList(),
+  val updatedReferencePaths: List<String> = emptyList(),
+  val removedSidecarPaths: List<String> = emptyList(),
+  val updatedFsVerityPaths: List<String> = emptyList(),
+  val coherenceReport: OsCoherenceReport? = null,
 )

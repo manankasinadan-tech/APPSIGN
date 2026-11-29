@@ -112,16 +112,15 @@ object OsSignResignEngine {
     }
 
     val groupByOldSha = inspection.groups.associateBy { it.sha256 }
-    val newCertByOldSha =
-      inspection.groups.associate { grp -> grp.sha256 to resolvedKeys.getValue(grp.groupId).certificate }
-
-    val backupEntries = mutableListOf<OsBackupEntry>()
     val outcomes = mutableListOf<OsArtifactResignOutcome>()
+    val backupEntries = mutableListOf<OsBackupEntry>()
 
     val allSignedArtifacts = inspection.groups.flatMap { grp -> grp.artifacts.map { grp to it } }
     val uniqueRefPaths = inspection.allPermissionReferences.groupBy { it.absolutePath }
     val totalSteps = allSignedArtifacts.size + uniqueRefPaths.size
     var stepCounter = 0
+
+    val succeededGroupIds = mutableSetOf<String>()
 
     // 2. Re-sign impacted binaries in place (strictly ignoring symlinks)
     for ((group, artifact) in allSignedArtifacts) {
@@ -140,14 +139,14 @@ object OsSignResignEngine {
 
       val outcome =
         runCatching {
-          val backedUp =
-            if (plan.createBackups) {
-              ensureBackup(targetFile, "BINARY", backupEntries)
-            } else {
-              false
-            }
-
-          val tempOut = File.createTempFile("appsign_os_resign_", ".${targetFile.extension.ifBlank { "tmp" }}", targetFile.parentFile ?: askOutputDir)
+          val tempParent =
+            targetFile.parentFile?.takeIf { it.exists() && it.canWrite() } ?: askOutputDir
+          val tempOut =
+            File.createTempFile(
+              "appsign_os_resign_",
+              ".${targetFile.extension.ifBlank { "tmp" }}",
+              tempParent,
+            )
           try {
             when (artifact.kind) {
               OsArtifactKind.JAR -> {
@@ -156,7 +155,14 @@ object OsSignResignEngine {
                 if (!postJar.verified) {
                   throw IllegalStateException("Post-sign JAR verification failed for ${artifact.relativePath}")
                 }
+                val backedUp =
+                  if (plan.createBackups) {
+                    ensureBackup(targetFile, "BINARY", backupEntries)
+                  } else {
+                    false
+                  }
                 replaceInPlaceSafely(tempOut, targetFile)
+                succeededGroupIds += group.groupId
                 OsArtifactResignOutcome(
                   relativePath = artifact.relativePath,
                   absolutePath = artifact.absolutePath,
@@ -208,6 +214,12 @@ object OsSignResignEngine {
                 if (!res.success) {
                   throw IllegalStateException(res.errorMessage ?: "APK/APEX signing failed")
                 }
+                val backedUp =
+                  if (plan.createBackups) {
+                    ensureBackup(targetFile, "BINARY", backupEntries)
+                  } else {
+                    false
+                  }
                 replaceInPlaceSafely(tempOut, targetFile)
                 val verifyMinSdk =
                   targetMinSdk
@@ -220,6 +232,7 @@ object OsSignResignEngine {
                 if (!postVerify.verified) {
                   throw IllegalStateException("Post-replace verify failed: ${postVerify.errors.joinToString()}")
                 }
+                succeededGroupIds += group.groupId
                 OsArtifactResignOutcome(
                   relativePath = artifact.relativePath,
                   absolutePath = artifact.absolutePath,
@@ -252,8 +265,14 @@ object OsSignResignEngine {
       outcomes += outcome
     }
 
-    // 3. Update cryptographic references in permission/config files while preserving rules and mappings
-    var refsUpdatedCount = 0
+    // Only update references for groups where at least one binary succeeded (or reference-only groups)
+    val newCertByOldSha =
+      inspection.groups
+        .filter { grp -> grp.artifacts.isEmpty() || grp.groupId in succeededGroupIds }
+        .associate { grp -> grp.sha256 to resolvedKeys.getValue(grp.groupId).certificate }
+
+    // 3. Update cryptographic references in permission/config files only when effective bytes change
+    val updatedRefRelPaths = mutableListOf<String>()
     for ((absPath, refsForFile) in uniqueRefPaths) {
       stepCounter++
       val refFile = File(absPath)
@@ -261,17 +280,13 @@ object OsSignResignEngine {
       if (Files.isSymbolicLink(refFile.toPath()) || !refFile.exists()) continue
 
       runCatching {
-        val backedUp =
+        val newBytes = computeUpdatedReferenceBytes(refFile, refsForFile, newCertByOldSha)
+        if (newBytes != null) {
           if (plan.createBackups) {
             ensureBackup(refFile, "REFERENCE", backupEntries)
-          } else {
-            false
           }
-        val updated = updateReferenceFileInPlace(refFile, refsForFile, newCertByOldSha)
-        if (updated) {
-          refsUpdatedCount++
-        } else if (backedUp) {
-          // No effective byte change needed
+          writeBytesInPlaceSafely(refFile, newBytes, askOutputDir)
+          updatedRefRelPaths += refsForFile.first().relativePath
         }
       }.onFailure { err ->
         warnings += "Failed updating reference '${refFile.name}': ${err.message}"
@@ -301,7 +316,7 @@ object OsSignResignEngine {
       totalResigned = outcomes.size,
       totalSucceeded = succeeded,
       totalFailed = failed,
-      totalReferencesUpdated = refsUpdatedCount,
+      totalReferencesUpdated = updatedRefRelPaths.size,
       totalPreserved = inspection.preservedUnsignedCount,
       symlinksIgnoredCount = inspection.symlinksIgnoredCount,
       generatedAskPaths = generatedAskPaths,
@@ -309,6 +324,7 @@ object OsSignResignEngine {
       outcomes = outcomes,
       backupManifest = backupManifest,
       warnings = warnings,
+      updatedReferencePaths = updatedRefRelPaths,
     )
   }
 
@@ -327,6 +343,7 @@ object OsSignResignEngine {
         continue
       }
       runCatching {
+        orig.parentFile?.mkdirs()
         replaceInPlaceSafely(bak, orig)
         restored++
       }.onFailure { err ->
@@ -356,7 +373,7 @@ object OsSignResignEngine {
     return deleted to errors
   }
 
-  private fun ensureBackup(
+  internal fun ensureBackup(
     targetFile: File,
     kind: String,
     backupEntries: MutableList<OsBackupEntry>,
@@ -377,9 +394,13 @@ object OsSignResignEngine {
     return true
   }
 
-  private fun replaceInPlaceSafely(sourceTemp: File, destination: File) {
-    // Preserve POSIX permissions when running on POSIX filesystems (Linux/Android)
-    val origPerms = runCatching { Files.getPosixFilePermissions(destination.toPath()) }.getOrNull()
+  internal fun replaceInPlaceSafely(sourceTemp: File, destination: File) {
+    // Preserve POSIX permissions from destination or sourceTemp when running on POSIX filesystems
+    val origPerms =
+      runCatching {
+        if (destination.exists()) Files.getPosixFilePermissions(destination.toPath())
+        else Files.getPosixFilePermissions(sourceTemp.toPath())
+      }.getOrNull()
     try {
       Files.move(
         sourceTemp.toPath(),
@@ -388,29 +409,42 @@ object OsSignResignEngine {
         StandardCopyOption.ATOMIC_MOVE,
       )
     } catch (_: Exception) {
-      Files.move(sourceTemp.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+      try {
+        Files.move(sourceTemp.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+      } catch (_: Exception) {
+        Files.copy(sourceTemp.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        sourceTemp.delete()
+      }
     }
     if (origPerms != null) {
       runCatching { Files.setPosixFilePermissions(destination.toPath(), origPerms) }
     }
   }
 
-  private fun updateReferenceFileInPlace(
+  internal fun writeBytesInPlaceSafely(file: File, bytes: ByteArray, fallbackTempDir: File) {
+    val tempParent = file.parentFile?.takeIf { it.exists() && it.canWrite() } ?: fallbackTempDir
+    val temp = File.createTempFile("appsign_ref_", ".tmp", tempParent)
+    try {
+      temp.writeBytes(bytes)
+      replaceInPlaceSafely(temp, file)
+    } finally {
+      if (temp.exists()) temp.delete()
+    }
+  }
+
+  internal fun computeUpdatedReferenceBytes(
     file: File,
     refs: List<OsPermissionReference>,
     newCertByOldSha256: Map<String, java.security.cert.X509Certificate>,
-  ): Boolean {
+  ): ByteArray? {
+    if (newCertByOldSha256.isEmpty()) return null
     if (refs.any { it.format == OsReferenceFormat.STANDALONE_CERT_FILE }) {
       val oldSha = refs.first { it.format == OsReferenceFormat.STANDALONE_CERT_FILE }.matchedSignerSha256
-      val newCert = newCertByOldSha256[oldSha] ?: return false
-      val temp = File.createTempFile("appsign_cert_", ".tmp", file.parentFile)
-      try {
-        temp.writeBytes(newCert.encoded)
-        replaceInPlaceSafely(temp, file)
-      } finally {
-        if (temp.exists()) temp.delete()
-      }
-      return true
+      val newCert = newCertByOldSha256[oldSha] ?: return null
+      val newEncoded = newCert.encoded
+      val origBytes = file.readBytes()
+      if (origBytes.contentEquals(newEncoded)) return null
+      return newEncoded
     }
 
     val originalText = file.readText(Charsets.UTF_8)
@@ -457,16 +491,8 @@ object OsSignResignEngine {
       }
     }
 
-    if (updatedText == originalText) return false
-
-    val temp = File.createTempFile("appsign_ref_", ".tmp", file.parentFile)
-    try {
-      temp.writeText(updatedText, Charsets.UTF_8)
-      replaceInPlaceSafely(temp, file)
-    } finally {
-      if (temp.exists()) temp.delete()
-    }
-    return true
+    if (updatedText == originalText) return null
+    return updatedText.toByteArray(Charsets.UTF_8)
   }
 
   private fun replaceCasePreserving(input: String, oldToken: String, newUpperColonToken: String): String {
@@ -476,7 +502,7 @@ object OsSignResignEngine {
     return result
   }
 
-  private fun writeAskToDir(container: AskContainer, alias: String, dir: File): File {
+  internal fun writeAskToDir(container: AskContainer, alias: String, dir: File): File {
     val safeAlias = alias.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "os_key" }
     val target = File(dir, "${safeAlias}_${container.keyId.take(8)}.ask")
     AskKeyManager.writeAsk(container, target)

@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Key
@@ -60,6 +61,7 @@ fun HomeScreen(
   onOpenVerify: () -> Unit,
   onOpenResign: () -> Unit,
   onOpenOsSign: () -> Unit,
+  onOpenOsSignPro: () -> Unit,
   onOpenKeys: () -> Unit,
   onOpenHistory: () -> Unit,
   onOpenDocs: () -> Unit,
@@ -152,6 +154,17 @@ fun HomeScreen(
         accentColor = MaterialTheme.colorScheme.tertiary,
         testTag = "home_os_sign_card",
         onClick = onOpenOsSign,
+      )
+
+      Spacer(Modifier.height(14.dp))
+
+      HeroOperationCard(
+        title = strings.osSignProHeroTitle,
+        description = strings.osSignProHeroDesc,
+        icon = Icons.Rounded.AutoAwesome,
+        accentColor = MaterialTheme.colorScheme.primary,
+        testTag = "home_os_sign_pro_card",
+        onClick = onOpenOsSignPro,
       )
 
       Spacer(Modifier.height(24.dp))

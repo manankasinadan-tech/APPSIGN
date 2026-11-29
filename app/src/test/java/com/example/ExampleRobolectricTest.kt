@@ -236,4 +236,92 @@ class ExampleRobolectricTest {
     val updated = repo.historyFlow.first()
     assertTrue(updated.any { it.fileNames == "ROM2" && it.reportJson.isEmpty() })
   }
+
+  @Test
+  fun `osSignPro live log smart AOSP filter coherence audit restore and delete bak work`() {
+    val tmpDir = Files.createTempDirectory("robo_ossign_pro_").toFile()
+    try {
+      val platKey =
+        AskKeyManager.unlockAsk(
+          AskKeyManager.createAsk(
+            CreateAskOptions(alias = "pro-plat", algorithm = KeyAlgorithm.RSA_2048, commonName = "ProPlatform"),
+          ),
+          null,
+        )
+      val unsigned = File(tmpDir, "tmp.apk").also { createMinimalUnsignedApk(it) }
+      val sysApk = File(tmpDir, "priv-app/SysUI/SysUI.apk")
+      assertTrue(
+        ApkSignerEngine.resign(
+            unsigned,
+            sysApk,
+            platKey,
+            SigningOptions(enableV1 = true, enableV2 = true, enableV3 = true),
+          )
+          .success
+      )
+      unsigned.delete()
+      val origBytes = sysApk.readBytes()
+
+      val odexFile = File(tmpDir, "priv-app/SysUI/oat/arm64/SysUI.odex").apply { parentFile?.mkdirs(); writeBytes(byteArrayOf(1, 2, 3)) }
+      val fsvFile = File(tmpDir, "priv-app/SysUI/SysUI.apk.fsv_meta").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+
+      val hexUpper = CryptoSupport.encodeCertHexDer(platKey.certificate, uppercase = true)
+      val macXml = File(tmpDir, "etc/permissions/mac_permissions.xml").apply { parentFile?.mkdirs() }
+      macXml.writeText("""<policy><signer signature="$hexUpper"><seinfo value="plat"/></signer></policy>""")
+
+      val sym = File(tmpDir, "priv-app/SysUI/link.apk").toPath()
+      Files.createSymbolicLink(sym, sysApk.toPath())
+
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("home_os_sign_pro_card").performScrollTo().performClick()
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("ossign_pro_live_log_card").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("ossign_pro_path_input").performScrollTo().performTextReplacement(tmpDir.absolutePath)
+      composeTestRule.onNodeWithTag("ossign_pro_verify_button").performScrollTo().performClick()
+
+      composeTestRule.waitUntil(timeoutMillis = 15_000) {
+        composeTestRule.onAllNodesWithTag("ossign_pro_dashboard").fetchSemanticsNodes().isNotEmpty()
+      }
+
+      // Open 3-strategy modal and execute RESIGN
+      composeTestRule.onNodeWithTag("ossign_pro_resign_button").performScrollTo().performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("os_strategy_confirm_button").performClick()
+
+      composeTestRule.waitUntil(timeoutMillis = 20_000) {
+        composeTestRule.onAllNodesWithTag("ossign_pro_coherence_card").fetchSemanticsNodes().isNotEmpty()
+      }
+      assertFalse(odexFile.exists())
+      assertFalse(fsvFile.exists())
+      assertTrue(Files.isSymbolicLink(sym))
+
+      // Restore (.bak) brings back APK + odex + fsv_meta
+      composeTestRule.onNodeWithTag("ossign_pro_restore_bak_button").performScrollTo().performClick()
+      composeTestRule.waitUntil(timeoutMillis = 15_000) {
+        composeTestRule.onAllNodesWithTag("ossign_pro_restore_bak_button").fetchSemanticsNodes().isEmpty()
+      }
+      assertTrue(origBytes.contentEquals(sysApk.readBytes()))
+      assertTrue(odexFile.exists())
+      assertTrue(fsvFile.exists())
+
+      // Re-run with Clone strategy then Delete .bak
+      composeTestRule.onNodeWithTag("ossign_pro_resign_button").performScrollTo().performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("os_strategy_clone").performClick()
+      composeTestRule.onNodeWithTag("os_strategy_confirm_button").performClick()
+
+      composeTestRule.waitUntil(timeoutMillis = 20_000) {
+        composeTestRule.onAllNodesWithTag("ossign_pro_delete_bak_button").fetchSemanticsNodes().isNotEmpty()
+      }
+      composeTestRule.onNodeWithTag("ossign_pro_delete_bak_button").performScrollTo().performClick()
+      composeTestRule.waitUntil(timeoutMillis = 15_000) {
+        composeTestRule.onAllNodesWithTag("ossign_pro_delete_bak_button").fetchSemanticsNodes().isEmpty()
+      }
+      assertFalse(File("${sysApk.absolutePath}${OsSignResignEngine.BACKUP_SUFFIX}").exists())
+      assertTrue(Files.isSymbolicLink(sym))
+    } finally {
+      tmpDir.deleteRecursively()
+    }
+  }
 }

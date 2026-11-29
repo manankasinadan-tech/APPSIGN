@@ -27,6 +27,9 @@ import com.hephaistos.appsign.core.model.AskInspectResult
 import com.hephaistos.appsign.core.model.AskMode
 import com.hephaistos.appsign.core.model.CreateAskOptions
 import com.hephaistos.appsign.core.model.IdentityInput
+import com.hephaistos.appsign.core.model.OsDisposition
+import com.hephaistos.appsign.core.model.OsProLogEntry
+import com.hephaistos.appsign.core.model.OsProLogLevel
 import com.hephaistos.appsign.core.model.OsResignKeyStrategy
 import com.hephaistos.appsign.core.model.ResignProResult
 import com.hephaistos.appsign.core.model.SigningOptions
@@ -34,6 +37,8 @@ import com.hephaistos.appsign.core.model.TargetSignatureProfile
 import com.hephaistos.appsign.core.model.VerificationStatus
 import com.hephaistos.appsign.core.report.ReportFormatters
 import java.io.File
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -125,7 +130,11 @@ class AppsignViewModel(
   private val _osSignState = MutableStateFlow(OsSignUiState())
   val osSignState: StateFlow<OsSignUiState> = _osSignState.asStateFlow()
 
+  private val _osSignProState = MutableStateFlow(OsSignProUiState())
+  val osSignProState: StateFlow<OsSignProUiState> = _osSignProState.asStateFlow()
+
   private val coordinator = OsSignAndProCoordinator(appContext, keyRepo, historyRepo)
+  private val proLogTimeFmt = DateTimeFormatter.ofPattern("HH:mm:ss")
 
   private val _hasStoragePermission = MutableStateFlow(DeviceStorageHelper.hasFullStorageAccess(appContext))
   val hasStoragePermission: StateFlow<Boolean> = _hasStoragePermission.asStateFlow()
@@ -146,6 +155,15 @@ class AppsignViewModel(
             viaRoot = persisted.viaRoot,
             activeBackupManifest = persisted.manifest,
             activeBackupViaRoot = persisted.viaRoot,
+          )
+      }
+      coordinator.loadPersistedProBackupState()?.let { persistedPro ->
+        _osSignProState.value =
+          _osSignProState.value.copy(
+            targetDirPath = persistedPro.manifest.rootDirectory,
+            viaRoot = persistedPro.viaRoot,
+            activeBackupManifest = persistedPro.manifest,
+            activeBackupViaRoot = persistedPro.viaRoot,
           )
       }
       settings.collect { s ->
@@ -880,7 +898,7 @@ class AppsignViewModel(
     if (cur.isRunning) return
     viewModelScope.launch {
       _osSignState.value = cur.copy(isRunning = true, errorMessage = null, statusMessage = null)
-      runCatching { coordinator.restoreBackups(manifest, cur.activeBackupViaRoot) }
+      runCatching { coordinator.restoreBackups(manifest, cur.activeBackupViaRoot, isPro = false) }
         .onSuccess { (count, errors) ->
           _osSignState.value =
             _osSignState.value.copy(
@@ -903,7 +921,7 @@ class AppsignViewModel(
     if (cur.isRunning) return
     viewModelScope.launch {
       _osSignState.value = cur.copy(isRunning = true, errorMessage = null, statusMessage = null)
-      runCatching { coordinator.deleteBackups(manifest, cur.activeBackupViaRoot) }
+      runCatching { coordinator.deleteBackups(manifest, cur.activeBackupViaRoot, isPro = false) }
         .onSuccess { (count, errors) ->
           _osSignState.value =
             _osSignState.value.copy(
@@ -915,6 +933,244 @@ class AppsignViewModel(
         }
         .onFailure { err ->
           _osSignState.value = _osSignState.value.copy(isRunning = false, errorMessage = err.message)
+        }
+    }
+  }
+
+  // --- OS SIGN PRO FLOW ---
+
+  fun setOsProTargetDirectory(path: String, viaRoot: Boolean) {
+    _osSignProState.value =
+      _osSignProState.value.copy(
+        targetDirPath = path.trim(),
+        viaRoot = viaRoot,
+        inspectionReport = null,
+        selectedGroupIds = emptySet(),
+        resignReport = null,
+        errorMessage = null,
+        statusMessage = null,
+      )
+  }
+
+  fun toggleOsProGroupSelection(groupId: String) {
+    val cur = _osSignProState.value
+    val updated =
+      if (groupId in cur.selectedGroupIds) cur.selectedGroupIds - groupId
+      else cur.selectedGroupIds + groupId
+    _osSignProState.value = cur.copy(selectedGroupIds = updated)
+  }
+
+  fun selectAllCriticalAospGroups() {
+    val cur = _osSignProState.value
+    val report = cur.inspectionReport ?: return
+    val criticalIds =
+      report.groups.filter { it.disposition == OsDisposition.CRITICAL_AOSP }.map { it.groupId }.toSet()
+    _osSignProState.value = cur.copy(selectedGroupIds = criticalIds)
+  }
+
+  fun openOsProStrategyDialog() {
+    _osSignProState.value = _osSignProState.value.copy(showStrategyDialog = true, errorMessage = null)
+  }
+
+  fun dismissOsProStrategyDialog() {
+    _osSignProState.value = _osSignProState.value.copy(showStrategyDialog = false)
+  }
+
+  fun clearOsProLogs() {
+    _osSignProState.value = _osSignProState.value.copy(logs = emptyList())
+  }
+
+  private fun appendOsProLog(entry: OsProLogEntry) {
+    val cur = _osSignProState.value
+    val appended = (cur.logs + entry).takeLast(800)
+    _osSignProState.value = cur.copy(logs = appended)
+  }
+
+  private fun appendOsProUiLog(level: OsProLogLevel, message: String) {
+    appendOsProLog(
+      OsProLogEntry(
+        id = System.nanoTime(),
+        timestamp = LocalTime.now().format(proLogTimeFmt),
+        level = level,
+        message = message,
+      )
+    )
+  }
+
+  fun runOsProVerify() {
+    val cur = _osSignProState.value
+    if (cur.targetDirPath.isBlank() || cur.isRunning) return
+    viewModelScope.launch {
+      _osSignProState.value =
+        cur.copy(
+          isRunning = true,
+          logs = emptyList(),
+          errorMessage = null,
+          statusMessage = null,
+          resignReport = null,
+        )
+      var resolvedViaRoot = cur.viaRoot
+      runCatching {
+        coordinator.runOsProVerify(
+          targetDirPath = cur.targetDirPath,
+          viaRoot = cur.viaRoot,
+          onResolvedRootMode = { usedRoot ->
+            resolvedViaRoot = usedRoot
+            _osSignProState.value = _osSignProState.value.copy(viaRoot = usedRoot)
+          },
+          onLog = { entry -> appendOsProLog(entry) },
+        ) { count, label ->
+          _osSignProState.value =
+            _osSignProState.value.copy(progressCurrent = count, progressLabel = label)
+        }
+      }.onSuccess { report ->
+        val defaultSelected =
+          report.groups
+            .filter { it.disposition == OsDisposition.CRITICAL_AOSP }
+            .map { it.groupId }
+            .toSet()
+        _osSignProState.value =
+          _osSignProState.value.copy(
+            isRunning = false,
+            viaRoot = resolvedViaRoot,
+            inspectionReport = report,
+            selectedGroupIds = defaultSelected,
+            progressLabel = "",
+          )
+      }.onFailure { err ->
+        val msg = err.message ?: "OS SIGN PRO verify failed"
+        appendOsProUiLog(OsProLogLevel.ERROR, msg)
+        _osSignProState.value =
+          _osSignProState.value.copy(
+            isRunning = false,
+            errorMessage = msg,
+            progressLabel = "",
+          )
+      }
+    }
+  }
+
+  fun runOsProResign(
+    strategy: OsResignKeyStrategy,
+    identitiesPerGroup: Map<String, IdentityInput>,
+    selectedKeysPerGroup: Map<String, ManagedKeyEntity>,
+    passphrasesPerGroup: Map<String, CharArray>,
+    clonePassphrase: CharArray?,
+    createBackups: Boolean,
+  ) {
+    val cur = _osSignProState.value
+    if (cur.targetDirPath.isBlank() || cur.isRunning) return
+    viewModelScope.launch {
+      _osSignProState.value =
+        cur.copy(
+          showStrategyDialog = false,
+          isRunning = true,
+          createBackups = createBackups,
+          errorMessage = null,
+          statusMessage = null,
+        )
+      var resolvedViaRoot = cur.viaRoot
+      runCatching {
+        coordinator.runOsProResign(
+          targetDirPath = cur.targetDirPath,
+          viaRoot = cur.viaRoot,
+          existingInspection = cur.inspectionReport,
+          selectedGroupIds = cur.selectedGroupIds,
+          strategy = strategy,
+          identitiesPerGroup = identitiesPerGroup,
+          selectedKeysPerGroup = selectedKeysPerGroup,
+          passphrasesPerGroup = passphrasesPerGroup,
+          clonePassphrase = clonePassphrase,
+          createBackups = createBackups,
+          onResolvedRootMode = { usedRoot ->
+            resolvedViaRoot = usedRoot
+            _osSignProState.value = _osSignProState.value.copy(viaRoot = usedRoot)
+          },
+          onLog = { entry -> appendOsProLog(entry) },
+        ) { idx, total, label ->
+          _osSignProState.value =
+            _osSignProState.value.copy(progressCurrent = idx, progressTotal = total, progressLabel = label)
+        }
+      }.onSuccess { report ->
+        val updatedManifest = report.backupManifest ?: _osSignProState.value.activeBackupManifest
+        _osSignProState.value =
+          _osSignProState.value.copy(
+            isRunning = false,
+            viaRoot = resolvedViaRoot,
+            resignReport = report,
+            activeBackupManifest = updatedManifest,
+            activeBackupViaRoot = if (report.backupManifest != null) resolvedViaRoot else _osSignProState.value.activeBackupViaRoot,
+            archivedKeyPaths = report.generatedAskPaths,
+            progressLabel = "",
+            statusMessage =
+              "PRO: ${report.totalSucceeded}/${report.totalResigned} resignés • ${report.removedSidecarPaths.size} sidecars nettoyés",
+          )
+      }.onFailure { err ->
+        val msg = err.message ?: "OS SIGN PRO resign failed"
+        appendOsProUiLog(OsProLogLevel.ERROR, msg)
+        _osSignProState.value =
+          _osSignProState.value.copy(
+            isRunning = false,
+            errorMessage = msg,
+            progressLabel = "",
+          )
+      }
+    }
+  }
+
+  fun restoreOsProBackups() {
+    val cur = _osSignProState.value
+    val manifest = cur.activeBackupManifest ?: return
+    if (cur.isRunning) return
+    viewModelScope.launch {
+      _osSignProState.value = cur.copy(isRunning = true, errorMessage = null, statusMessage = null)
+      appendOsProUiLog(OsProLogLevel.INFO, "Restauration de ${manifest.entries.size} sauvegarde(s) .appsign.bak...")
+      runCatching { coordinator.restoreBackups(manifest, cur.activeBackupViaRoot, isPro = true) }
+        .onSuccess { (count, errors) ->
+          appendOsProUiLog(
+            if (errors.isEmpty()) OsProLogLevel.OK else OsProLogLevel.WARN,
+            "Restauration terminée : $count fichier(s) remis à l'état initial.",
+          )
+          _osSignProState.value =
+            _osSignProState.value.copy(
+              isRunning = false,
+              activeBackupManifest = if (errors.isEmpty()) null else manifest,
+              resignReport = null,
+              statusMessage = "Restored $count file(s) to original state.",
+              errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+            )
+        }
+        .onFailure { err ->
+          appendOsProUiLog(OsProLogLevel.ERROR, err.message ?: "Restore error")
+          _osSignProState.value = _osSignProState.value.copy(isRunning = false, errorMessage = err.message)
+        }
+    }
+  }
+
+  fun deleteOsProBackups() {
+    val cur = _osSignProState.value
+    val manifest = cur.activeBackupManifest ?: return
+    if (cur.isRunning) return
+    viewModelScope.launch {
+      _osSignProState.value = cur.copy(isRunning = true, errorMessage = null, statusMessage = null)
+      appendOsProUiLog(OsProLogLevel.INFO, "Suppression de ${manifest.entries.size} fichier(s) .appsign.bak...")
+      runCatching { coordinator.deleteBackups(manifest, cur.activeBackupViaRoot, isPro = true) }
+        .onSuccess { (count, errors) ->
+          appendOsProUiLog(
+            if (errors.isEmpty()) OsProLogLevel.OK else OsProLogLevel.WARN,
+            "$count fichier(s) .appsign.bak supprimé(s).",
+          )
+          _osSignProState.value =
+            _osSignProState.value.copy(
+              isRunning = false,
+              activeBackupManifest = if (errors.isEmpty()) null else manifest,
+              statusMessage = "Deleted $count .appsign.bak backup file(s).",
+              errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+            )
+        }
+        .onFailure { err ->
+          appendOsProUiLog(OsProLogLevel.ERROR, err.message ?: "Delete bak error")
+          _osSignProState.value = _osSignProState.value.copy(isRunning = false, errorMessage = err.message)
         }
     }
   }

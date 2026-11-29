@@ -54,7 +54,8 @@ object ApkSignerEngine {
       val effectiveInput: File
       val aligned: Boolean
       if (options.alignBeforeSign) {
-        tempAlignedFile = File.createTempFile("appsign_aligned_", ".apk")
+        val tempParent = outputApk.parentFile?.takeIf { it.exists() && it.canWrite() }
+        tempAlignedFile = File.createTempFile("appsign_aligned_", ".apk", tempParent)
         aligned = PureJvmZipAligner.align(inputApk, tempAlignedFile)
         effectiveInput = tempAlignedFile
       } else {

@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.outlined.AdminPanelSettings
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
@@ -18,6 +19,7 @@ import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
@@ -50,6 +52,7 @@ import com.hephaistos.appsign.android.ui.screens.DocumentationScreen
 import com.hephaistos.appsign.android.ui.screens.HistoryScreen
 import com.hephaistos.appsign.android.ui.screens.HomeScreen
 import com.hephaistos.appsign.android.ui.screens.KeyManagerScreen
+import com.hephaistos.appsign.android.ui.screens.OsSignProScreen
 import com.hephaistos.appsign.android.ui.screens.OsSignScreen
 import com.hephaistos.appsign.android.ui.screens.ResignScreen
 import com.hephaistos.appsign.android.ui.screens.SettingsScreen
@@ -61,6 +64,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object VerifyRoute
 @Serializable data object ResignRoute
 @Serializable data object OsSignRoute
+@Serializable data object OsSignProRoute
 @Serializable data object KeyManagerRoute
 @Serializable data object HistoryRoute
 @Serializable data object DocumentationRoute
@@ -88,6 +92,7 @@ fun AppsignApp(viewModel: AppsignViewModel) {
   val resignState by viewModel.resignState.collectAsStateWithLifecycle()
   val keyUiState by viewModel.keyUiState.collectAsStateWithLifecycle()
   val osSignState by viewModel.osSignState.collectAsStateWithLifecycle()
+  val osSignProState by viewModel.osSignProState.collectAsStateWithLifecycle()
   val hasStorage by viewModel.hasStoragePermission.collectAsStateWithLifecycle()
   val rootProbe by viewModel.rootProbe.collectAsStateWithLifecycle()
 
@@ -104,6 +109,7 @@ fun AppsignApp(viewModel: AppsignViewModel) {
     primaryNavItems +
       listOf(
         NavItem(OsSignRoute, strings.navOsSign, Icons.Rounded.AdminPanelSettings, Icons.Outlined.AdminPanelSettings, "nav_os_sign"),
+        NavItem(OsSignProRoute, strings.navOsSignPro, Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome, "nav_os_sign_pro"),
         NavItem(HistoryRoute, strings.navHistory, Icons.Rounded.History, Icons.Outlined.History, "nav_history"),
         NavItem(DocumentationRoute, strings.navDocs, Icons.AutoMirrored.Rounded.MenuBook, Icons.AutoMirrored.Outlined.MenuBook, "nav_docs"),
       )
@@ -174,6 +180,7 @@ fun AppsignApp(viewModel: AppsignViewModel) {
                 onOpenVerify = { navigateSingleTop(VerifyRoute) },
                 onOpenResign = { navigateSingleTop(ResignRoute) },
                 onOpenOsSign = { navigateSingleTop(OsSignRoute) },
+                onOpenOsSignPro = { navigateSingleTop(OsSignProRoute) },
                 onOpenKeys = { navigateSingleTop(KeyManagerRoute) },
                 onOpenHistory = { navigateSingleTop(HistoryRoute) },
                 onOpenDocs = { navigateSingleTop(DocumentationRoute) },
@@ -230,6 +237,25 @@ fun AppsignApp(viewModel: AppsignViewModel) {
                 onExecuteResign = viewModel::runOsResign,
                 onRestoreBackups = viewModel::restoreOsBackups,
                 onDeleteBackups = viewModel::deleteOsBackups,
+                onOpenSettings = { navigateSingleTop(SettingsRoute) },
+              )
+            }
+            composable<OsSignProRoute> {
+              OsSignProScreen(
+                state = osSignProState,
+                managedKeys = managedKeys,
+                defaultBrowseDir = settings.defaultBrowseDir,
+                rootEnabled = settings.rootAccessEnabled,
+                onSetDirectory = viewModel::setOsProTargetDirectory,
+                onToggleGroupSelection = viewModel::toggleOsProGroupSelection,
+                onSelectAllCritical = viewModel::selectAllCriticalAospGroups,
+                onClearLogs = viewModel::clearOsProLogs,
+                onVerify = viewModel::runOsProVerify,
+                onOpenStrategyDialog = viewModel::openOsProStrategyDialog,
+                onDismissStrategyDialog = viewModel::dismissOsProStrategyDialog,
+                onExecuteResign = viewModel::runOsProResign,
+                onRestoreBackups = viewModel::restoreOsProBackups,
+                onDeleteBackups = viewModel::deleteOsProBackups,
                 onOpenSettings = { navigateSingleTop(SettingsRoute) },
               )
             }

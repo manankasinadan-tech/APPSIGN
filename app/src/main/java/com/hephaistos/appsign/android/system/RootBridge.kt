@@ -22,6 +22,12 @@ data class RootApkCandidate(
   val displayLabel: String,
 )
 
+data class RootStageResult(
+  val stagedCount: Int,
+  val symlinksIgnoredCount: Int,
+  val sidecarRelativePaths: List<String>,
+)
+
 private enum class RootNamespaceMode {
   MOUNT_MASTER_LONG,
   MOUNT_MASTER_SHORT,
@@ -232,31 +238,40 @@ object RootBridge {
       destFile
     }
 
-  suspend fun stageDirectoryTreeViaRoot(remoteDir: String, stagingRoot: File): Int =
+  suspend fun stageDirectoryTreeViaRoot(remoteDir: String, stagingRoot: File): RootStageResult =
     withContext(Dispatchers.IO) {
       if (stagingRoot.exists()) stagingRoot.deleteRecursively()
       stagingRoot.mkdirs()
       val cleanRemote = remoteDir.trim().trimEnd('/').ifBlank { "/" }
       val qSrc = shellQuote(cleanRemote)
       val qDst = shellQuote(stagingRoot.absolutePath)
-      // Strictly never follow symlinks inside traversal (-type l -prune); handle spaces safely via read -r
+      val appUid = android.os.Process.myUid()
+      // Strictly never follow symlinks inside traversal (-type l -prune); chown staging tree to app UID so in-place signing works cleanly
       val script =
         """
         SRC=$qSrc
         DST=$qDst
+        APP_UID=$appUid
         [ -d "${'$'}SRC" ] || { echo "__ERR__:Directory not found under root: ${'$'}SRC"; exit 1; }
         cd "${'$'}SRC" || { echo "__ERR__:Cannot enter directory: ${'$'}SRC"; exit 1; }
+        SYM_CNT=${'$'}(find . -mindepth 1 -type l -prune 2>/dev/null | wc -l | tr -d ' ')
         COUNT=0
         find . -mindepth 1 -type l -prune -o -type f ! -name '*.appsign.bak' ! -name '*.bak' \( -name '*.apk' -o -name '*.apex' -o -name '*.capex' -o -name '*.jar' -o -name '*.idsig' -o -name '*.xml' -o -name '*.pem' -o -name '*.crt' -o -name '*.cer' -o -name '*.der' -o -name '*.avbpubkey' -o -name '*.pubkey' -o -name '*.conf' -o -name '*.cfg' -o -name '*.json' -o -name '*.txt' -o -name '*.prop' -o -name '*.rc' -o -name '*.policy' -o -name '*.info' \) -print | while IFS= read -r f; do
           rel="${'$'}{f#./}"
           dir_rel="${'$'}(dirname "${'$'}rel")"
           mkdir -p "${'$'}DST/${'$'}dir_rel"
           if cp -f "${'$'}f" "${'$'}DST/${'$'}rel"; then
-            chmod 644 "${'$'}DST/${'$'}rel" 2>/dev/null || true
             COUNT=${'$'}((COUNT+1))
           fi
         done
-        echo "STAGED=1"
+        find . -mindepth 1 -type l -prune -o -type f \( -name '*.odex' -o -name '*.vdex' -o -name '*.art' -o -name '*.fsv_meta' \) -print | while IFS= read -r sf; do
+          echo "__SIDECAR__:${'$'}{sf#./}"
+        done
+        chown -R "${'$'}APP_UID" "${'$'}DST" 2>/dev/null || true
+        chmod -R u+rwX,go+rX "${'$'}DST" 2>/dev/null || true
+        STAGED_REAL=${'$'}(find "${'$'}DST" -type f 2>/dev/null | wc -l | tr -d ' ')
+        echo "SYMLINKS=${'$'}SYM_CNT"
+        echo "STAGED=${'$'}STAGED_REAL"
         """.trimIndent()
       val process = startRootScript(script)
       val finished = process.waitFor(180, TimeUnit.SECONDS)
@@ -272,7 +287,20 @@ object RootBridge {
       if (process.exitValue() != 0) {
         throw IllegalStateException("Root staging failed: $output")
       }
-      Regex("""STAGED=(\d+)""").find(output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+      val stagedCount = Regex("""STAGED=(\d+)""").find(output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+      val symsIgnored = Regex("""SYMLINKS=(\d+)""").find(output)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+      val sidecars =
+        output
+          .lineSequence()
+          .filter { it.startsWith("__SIDECAR__:") }
+          .map { it.removePrefix("__SIDECAR__:").trim() }
+          .filter { it.isNotBlank() }
+          .toList()
+      RootStageResult(
+        stagedCount = stagedCount,
+        symlinksIgnoredCount = symsIgnored,
+        sidecarRelativePaths = sidecars,
+      )
     }
 
   suspend fun applyStagedFilesInPlaceViaRoot(
@@ -280,9 +308,10 @@ object RootBridge {
     remoteRootDir: File,
     relativePaths: List<String>,
     createBackups: Boolean,
+    sidecarRelativePathsToRemove: List<String> = emptyList(),
   ): OsBackupManifest? =
     withContext(Dispatchers.IO) {
-      if (relativePaths.isEmpty()) return@withContext null
+      if (relativePaths.isEmpty() && sidecarRelativePathsToRemove.isEmpty()) return@withContext null
       val backupEntries = mutableListOf<OsBackupEntry>()
       val commands = StringBuilder()
       commands.appendLine("set -e")
@@ -313,6 +342,20 @@ object RootBridge {
         commands.appendLine("fi")
       }
 
+      for (sRel in sidecarRelativePathsToRemove.distinct()) {
+        val remoteSidecar = File(remoteRootDir, sRel).absolutePath
+        val remoteBak = "${remoteSidecar}${OsSignResignEngine.BACKUP_SUFFIX}"
+        val qSidecar = shellQuote(remoteSidecar)
+        val qBak = shellQuote(remoteBak)
+        commands.appendLine("if [ ! -L $qSidecar ] && [ -f $qSidecar ]; then")
+        if (createBackups) {
+          commands.appendLine("  if [ ! -e $qBak ] && [ ! -L $qBak ]; then cp -p $qSidecar $qBak; fi")
+          backupEntries += OsBackupEntry(originalPath = remoteSidecar, backupPath = remoteBak, kind = "DELETED_BACKUP")
+        }
+        commands.appendLine("  rm -f $qSidecar")
+        commands.appendLine("fi")
+      }
+
       val process = startRootScript(commands.toString())
       val finished = process.waitFor(180, TimeUnit.SECONDS)
       if (!finished) {
@@ -328,7 +371,7 @@ object RootBridge {
           sessionId = UUID.randomUUID().toString(),
           rootDirectory = remoteRootDir.absolutePath,
           createdAtIso = CryptoSupport.nowIso(),
-          entries = backupEntries,
+          entries = backupEntries.distinctBy { it.originalPath },
         )
       } else {
         null
@@ -343,7 +386,9 @@ object RootBridge {
         for (entry in manifest.entries) {
           val qOrig = shellQuote(entry.originalPath)
           val qBak = shellQuote(entry.backupPath)
+          val qParent = shellQuote(File(entry.originalPath).parent ?: "/")
           appendLine("if [ ! -L $qOrig ] && [ ! -L $qBak ] && [ -f $qBak ]; then")
+          appendLine("  mkdir -p $qParent 2>/dev/null || true")
           appendLine("  if mv -f $qBak $qOrig; then echo \"RESTORED:${entry.originalPath}\"; else echo \"ERR:Failed ${entry.originalPath}\"; fi")
           appendLine("fi")
         }

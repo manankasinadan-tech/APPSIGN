@@ -194,6 +194,28 @@ data class AppsignStrings(
   val osPermMapTitle: String,
   val osScanStatsFormat: (Long, Int) -> String,
   val osRootRestrictedHint: String,
+  // OS SIGN PRO
+  val navOsSignPro: String,
+  val osSignProHeroTitle: String,
+  val osSignProHeroDesc: String,
+  val osSignProScreenTitle: String,
+  val osProLiveLogTitle: String,
+  val osProLogAll: String,
+  val osProLogErrors: String,
+  val osProLogSkips: String,
+  val osProLogOk: String,
+  val osProLogCopy: String,
+  val osProLogClear: String,
+  val osProLogEmpty: String,
+  val osProCriticalAospLabel: String,
+  val osProSkipGmsLabel: String,
+  val osProSkipApexLabel: String,
+  val osProOatSidecarsLabel: String,
+  val osProFsvMetaLabel: String,
+  val osProSelectCriticalBtn: String,
+  val osProCoherenceTitle: String,
+  val osProAskArchiveTitle: String,
+  val osProGroupIncludeToggle: String,
 )
 
 val LocalAppsignStrings = staticCompositionLocalOf { englishStrings() }
@@ -385,6 +407,28 @@ fun frenchStrings(): AppsignStrings =
     osPermMapTitle = "Cartographie permissions & certificats",
     osScanStatsFormat = { ms, files -> "Analyse en $ms ms • $files fichiers inspectés" },
     osRootRestrictedHint = "Dossiers protégés (/data/data, /data/local) : activez Root (su) ci-dessus.",
+    navOsSignPro = "OS PRO",
+    osSignProHeroTitle = "OS SIGN PRO",
+    osSignProHeroDesc =
+      "Resignature système intelligente AOSP avec log en direct, filtrage GMS/APEX verrouillés, nettoyage .odex/.vdex/.art & .fsv_meta, audit de cohérence et archivage .ask dans /sdcard/APPSIGN/KEY.",
+    osSignProScreenTitle = "OS SIGN PRO — Chaîne AOSP",
+    osProLiveLogTitle = "Journal d'exécution en direct",
+    osProLogAll = "Tout",
+    osProLogErrors = "Erreurs",
+    osProLogSkips = "Ignorés",
+    osProLogOk = "Succès",
+    osProLogCopy = "Copier logs",
+    osProLogClear = "Effacer",
+    osProLogEmpty = "En attente d'analyse ou de resignature…",
+    osProCriticalAospLabel = "AOSP Critique",
+    osProSkipGmsLabel = "GMS / 3P Ignorés",
+    osProSkipApexLabel = "APEX Verrouillés",
+    osProOatSidecarsLabel = "OAT/VDEX/ART",
+    osProFsvMetaLabel = ".fsv_meta",
+    osProSelectCriticalBtn = "Sélection AOSP critique",
+    osProCoherenceTitle = "Audit de cohérence post-resignature",
+    osProAskArchiveTitle = "Clés .ask complètes archivées",
+    osProGroupIncludeToggle = "Resigner ce groupe",
   )
 
 fun englishStrings(): AppsignStrings =
@@ -568,6 +612,28 @@ fun englishStrings(): AppsignStrings =
     osPermMapTitle = "Permission & Certificate Mapping",
     osScanStatsFormat = { ms, files -> "Scanned in $ms ms • $files files inspected" },
     osRootRestrictedHint = "Protected paths (/data/data, /data/local): enable Root (su) above.",
+    navOsSignPro = "OS PRO",
+    osSignProHeroTitle = "OS SIGN PRO",
+    osSignProHeroDesc =
+      "Intelligent AOSP boot-chain resigner with live execution logs, GMS & locked-APEX exclusion, .odex/.vdex/.art & .fsv_meta cleanup, coherence audit, and /sdcard/APPSIGN/KEY archival.",
+    osSignProScreenTitle = "OS SIGN PRO — Smart AOSP",
+    osProLiveLogTitle = "Live Execution Log",
+    osProLogAll = "All",
+    osProLogErrors = "Errors",
+    osProLogSkips = "Skipped",
+    osProLogOk = "Success",
+    osProLogCopy = "Copy logs",
+    osProLogClear = "Clear",
+    osProLogEmpty = "Waiting for verification or resigning run…",
+    osProCriticalAospLabel = "Critical AOSP",
+    osProSkipGmsLabel = "GMS / 3P Skipped",
+    osProSkipApexLabel = "Locked APEX",
+    osProOatSidecarsLabel = "OAT/VDEX/ART",
+    osProFsvMetaLabel = ".fsv_meta",
+    osProSelectCriticalBtn = "Select Critical AOSP",
+    osProCoherenceTitle = "Post-Resign Coherence Audit",
+    osProAskArchiveTitle = "Archived Complete .ask Keys",
+    osProGroupIncludeToggle = "Resign this group",
   )
 
 private fun frenchDocSections(): List<DocSection> =
@@ -628,6 +694,12 @@ private fun frenchDocSections(): List<DocSection> =
         "• RESIGNPRO détecte la taille/courbe exacte, les schémas et les multi-signataires d'un APK cible ; vous ne saisissez que les identités et APPSIGN crée la clé .ask correspondante.\n" +
           "• OS Sign explore n'importe quel dossier (y compris /data/data ou /data/local via su), ignore strictement tous les liens symboliques, regroupe les APK/APEX/JAR par clé partagée, détecte les certificats hex/PEM/empreintes dans les XML/configs, resigne sur place avec sauvegarde .appsign.bak, et propose Restaurer ou Supprimer .bak.",
     ),
+    DocSection(
+      title = "7. OS SIGN PRO (Chaîne AOSP intelligente)",
+      summary = "Filtrage critique AOSP, nettoyage ART/fsv_meta, audit cohérence & archivage /sdcard/APPSIGN/KEY.",
+      body =
+        "OS SIGN PRO inspecte les manifestes binaires (sharedUserId, coreApp, package), exclut par défaut les applications Google/GMS et les APEX verrouillés par apex_pubkey, diffuse un journal en direct filtrable, sauvegarde (.appsign.bak) puis supprime les artefacts .odex/.vdex/.art et .fsv_meta associés, met à jour les certificats fs-verity et permissions, puis valide la cohérence finale tout en archivant les clés .ask complètes dans /sdcard/APPSIGN/KEY.",
+    ),
   )
 
 private fun englishDocSections(): List<DocSection> =
@@ -685,5 +757,11 @@ private fun englishDocSections(): List<DocSection> =
       body =
         "• RESIGNPRO inspects the target APK's exact schemes, algorithm, key bit length/curve, and validity; enter identities only and APPSIGN generates matching .ask keys.\n" +
           "• OS Sign browses any directory (including /data/data or /data/local via su), strictly skips all symbolic links, clusters APKs/APEX/JARs by shared signer, dynamically locates XML/PEM/fingerprint cert refs, resigns in-place with .appsign.bak safety backups, and exposes Restore / Delete .bak actions.",
+    ),
+    DocSection(
+      title = "7. OS SIGN PRO (Smart AOSP Trust Chain)",
+      summary = "Critical AOSP filtering, ART/fsv_meta cleanup, coherence audit & /sdcard/APPSIGN/KEY archival.",
+      body =
+        "OS SIGN PRO parses binary AndroidManifest attributes (sharedUserId, coreApp, package), excludes Google/GMS and apex_pubkey-locked APEX containers by default, streams live filterable logs, backs up (.appsign.bak) and cleans stale .odex/.vdex/.art and .fsv_meta sidecars, updates fs-verity certificates and permission refs, verifies post-resign coherence, and archives complete .ask containers to /sdcard/APPSIGN/KEY.",
     ),
   )

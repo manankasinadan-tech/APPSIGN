@@ -675,9 +675,14 @@ private fun OsInspectionDashboard(report: OsSignInspectionReport) {
 
 @Composable
 private fun OsResignSummaryCard(report: OsSignResignReport) {
+  val failedOutcomes = report.outcomes.filter { !it.success }
   SectionCard {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+      Icon(
+        imageVector = if (report.totalFailed == 0) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
+        contentDescription = null,
+        tint = if (report.totalFailed == 0) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+      )
       Spacer(Modifier.width(8.dp))
       Text(
         text = "OS Sign (${report.strategy.name}): ${report.totalSucceeded}/${report.totalResigned}",
@@ -687,10 +692,29 @@ private fun OsResignSummaryCard(report: OsSignResignReport) {
     }
     Spacer(Modifier.height(6.dp))
     Text(
-      text = "Refs updated: ${report.totalReferencesUpdated} • Preserved: ${report.totalPreserved} • Symlinks ignored: ${report.symlinksIgnoredCount} • ${report.durationMs} ms",
+      text = "Refs updated: ${report.totalReferencesUpdated} • Failed: ${report.totalFailed} • Preserved: ${report.totalPreserved} • Symlinks ignored: ${report.symlinksIgnoredCount} • ${report.durationMs} ms",
       style = MaterialTheme.typography.bodySmall,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
+    if (failedOutcomes.isNotEmpty()) {
+      Spacer(Modifier.height(8.dp))
+      failedOutcomes.take(6).forEach { fail ->
+        Text(
+          text = "• ✕ ${fail.relativePath}: ${fail.details}",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.error,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      if (failedOutcomes.size > 6) {
+        Text(
+          text = "... +${failedOutcomes.size - 6} more failures",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.error,
+        )
+      }
+    }
     if (report.generatedAskKeys.isNotEmpty()) {
       Spacer(Modifier.height(6.dp))
       report.generatedAskKeys.forEach { ask ->

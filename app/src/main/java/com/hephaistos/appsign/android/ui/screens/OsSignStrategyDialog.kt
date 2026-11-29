@@ -64,6 +64,7 @@ fun OsSignStrategyDialog(
   inspection: OsSignInspectionReport?,
   managedKeys: List<ManagedKeyEntity>,
   initialCreateBackups: Boolean,
+  selectedGroupIds: Set<String>? = null,
   onConfirm: (
     strategy: OsResignKeyStrategy,
     identitiesPerGroup: Map<String, IdentityInput>,
@@ -75,7 +76,11 @@ fun OsSignStrategyDialog(
   onDismiss: () -> Unit,
 ) {
   val strings = LocalAppsignStrings.current
-  val groups = inspection?.groups.orEmpty()
+  val groups =
+    remember(inspection, selectedGroupIds) {
+      val all = inspection?.groups.orEmpty()
+      if (selectedGroupIds == null) all else all.filter { it.groupId in selectedGroupIds }
+    }
   var selectedStrategy by remember { mutableStateOf(OsResignKeyStrategy.CREATE_WITH_IDENTITIES) }
   var createBackups by remember { mutableStateOf(initialCreateBackups) }
   var newKeyPassphrase by remember { mutableStateOf("") }

@@ -197,6 +197,15 @@ object ReportFormatters {
       appendLine("${if (french) "Réf. MàJ" else "Refs Updated"}: ${report.totalReferencesUpdated}")
       appendLine("${if (french) "Préservés" else "Preserved"}   : ${report.totalPreserved}")
       appendLine("${if (french) "Symlinks" else "Symlinks"}    : ${report.symlinksIgnoredCount}")
+      if (report.removedSidecarPaths.isNotEmpty()) {
+        appendLine("  Sidecars  : ${report.removedSidecarPaths.size} removed (.odex/.vdex/.art/.fsv_meta)")
+      }
+      if (report.updatedFsVerityPaths.isNotEmpty()) {
+        appendLine("  fs-verity : ${report.updatedFsVerityPaths.size} cert(s) updated")
+      }
+      report.coherenceReport?.let { coh ->
+        appendLine("  Coherence : ${if (coh.passed) "PASSED" else "WARNING"} - ${coh.summary}")
+      }
       report.generatedAskPaths.forEach { appendLine("  ASK Key   : $it") }
       if (report.backupManifest != null) {
         appendLine("  Backups   : ${report.backupManifest.entries.size} .appsign.bak")
