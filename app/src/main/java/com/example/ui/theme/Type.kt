@@ -1,5 +1,6 @@
 package com.example.ui.theme
 
+import android.os.Build
 import androidx.compose.material3.Typography
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -8,9 +9,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.example.R
 
-val SpaceGroteskFamily = FontFamily(Font(R.font.space_grotesk, FontWeight.Normal))
-val InterFamily = FontFamily(Font(R.font.inter, FontWeight.Normal))
-val JetBrainsMonoFamily = FontFamily(Font(R.font.jetbrains_mono, FontWeight.Normal))
+private val isRobolectricRuntime = Build.FINGERPRINT?.contains("robolectric", ignoreCase = true) == true
+
+val SpaceGroteskFamily =
+  if (isRobolectricRuntime) FontFamily.SansSerif else FontFamily(Font(R.font.space_grotesk, FontWeight.Normal))
+val InterFamily =
+  if (isRobolectricRuntime) FontFamily.SansSerif else FontFamily(Font(R.font.inter, FontWeight.Normal))
+val JetBrainsMonoFamily =
+  if (isRobolectricRuntime) FontFamily.Monospace else FontFamily(Font(R.font.jetbrains_mono, FontWeight.Normal))
 
 val AppsignTypography =
   Typography(

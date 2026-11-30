@@ -43,10 +43,10 @@ jobs:
         run: chmod +x scripts/appsign
 
       - name: Run APPSIGN CORE & CLI tests
-        run: gradle :appsign-core:test :appsign-cli:test --no-configuration-cache --console=plain --stacktrace
+        run: gradle :appsign-core:test :appsign-cli:test --no-configuration-cache --console=plain
 
       - name: Build standalone CLI fat JAR
-        run: gradle :appsign-cli:fatJar --no-configuration-cache --console=plain --stacktrace
+        run: gradle :appsign-cli:fatJar --no-configuration-cache --console=plain
 
       - name: Smoke test appsign CLI script
         run: |
@@ -54,28 +54,48 @@ jobs:
           ./scripts/appsign --help
 
       - name: Run Android Robolectric & unit tests
-        run: gradle :app:testDebugUnitTest --no-configuration-cache --console=plain --stacktrace
+        run: gradle :app:testDebugUnitTest --no-configuration-cache --console=plain
 
       - name: Print failed Android test details
         if: failure()
         run: |
           python3 - <<'PY'
-          import glob, xml.etree.ElementTree as ET
+          import glob, os, xml.etree.ElementTree as ET
           files = sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"))
           print(f"Found {len(files)} JUnit XML files")
+          summary_lines = ["## Android Unit / Robolectric Test Failures\n"]
+          failure_count = 0
           for path in files:
               tree = ET.parse(path)
               root = tree.getroot()
               for tc in root.findall("testcase"):
                   for tag in ("failure", "error"):
                       for node in tc.findall(tag):
-                          print(f"::error::{tc.attrib.get('classname')}.{tc.attrib.get('name')}: {node.attrib.get('message', '')}")
-                          if node.text:
-                              print(node.text.strip())
+                          failure_count += 1
+                          test_id = f"{tc.attrib.get('classname')}.{tc.attrib.get('name')}"
+                          exc_type = node.attrib.get("type", tag)
+                          raw_msg = (node.attrib.get("message") or "").strip()
+                          first_line = (raw_msg.splitlines()[0] if raw_msg else exc_type)[:200]
+                          print(f"::error title={test_id}::{first_line}")
+                          print(f"\n=== FAILURE: {test_id} ({exc_type}) ===")
+                          if raw_msg:
+                              print(raw_msg)
+                          stack = (node.text or "").strip()
+                          if stack:
+                              print(stack[:4000])
+                          summary_lines.append(f"### `{test_id}` ({exc_type})\n")
+                          if raw_msg:
+                              summary_lines.append(f"```\n{raw_msg[:1500]}\n```\n")
+                          if stack:
+                              summary_lines.append(f"<details><summary>Stack trace</summary>\n\n```\n{stack[:3000]}\n```\n</details>\n")
               syserr = root.find("system-err")
               if syserr is not None and syserr.text and ("Exception" in syserr.text or "FAILURE" in syserr.text):
                   print(f"--- system-err ({path}) ---")
                   print(syserr.text[-4000:])
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path and failure_count > 0:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(summary_lines))
           PY
 
       - name: Upload Android test reports on failure
@@ -86,7 +106,7 @@ jobs:
           path: app/build/reports/tests/testDebugUnitTest/
 
       - name: Build Android Debug APK
-        run: gradle :app:assembleDebug --no-configuration-cache --console=plain --stacktrace
+        run: gradle :app:assembleDebug --no-configuration-cache --console=plain
 
       - name: Upload build artifacts (APK + CLI)
         uses: actions/upload-artifact@v4
