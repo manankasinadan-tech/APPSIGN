@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -150,27 +151,28 @@ class AppsignViewModel(
     viewModelScope.launch {
       keyRepo.syncDiskKeys()
       coordinator.loadPersistedBackupState()?.let { persisted ->
-        _osSignState.value =
-          _osSignState.value.copy(
+        _osSignState.update {
+          it.copy(
             targetDirPath = persisted.manifest.rootDirectory,
             viaRoot = persisted.viaRoot,
             activeBackupManifest = persisted.manifest,
             activeBackupViaRoot = persisted.viaRoot,
           )
+        }
       }
       coordinator.loadPersistedProBackupState()?.let { persistedPro ->
-        _osSignProState.value =
-          _osSignProState.value.copy(
+        _osSignProState.update {
+          it.copy(
             targetDirPath = persistedPro.manifest.rootDirectory,
             viaRoot = persistedPro.viaRoot,
             activeBackupManifest = persistedPro.manifest,
             activeBackupViaRoot = persistedPro.viaRoot,
           )
+        }
       }
       settings.collect { s ->
-        val current = _resignState.value
-        if (!current.isRunning && current.results.isEmpty() && current.targets.isEmpty()) {
-          _resignState.value =
+        _resignState.update { current ->
+          if (!current.isRunning && current.results.isEmpty() && current.targets.isEmpty()) {
             current.copy(
               enableV1 = s.defaultV1,
               enableV2 = s.defaultV2,
@@ -180,6 +182,9 @@ class AppsignViewModel(
               alignBeforeSign = s.alignBeforeSign,
               outputDirectoryPath = s.defaultOutputDir,
             )
+          } else {
+            current
+          }
         }
       }
     }
@@ -218,14 +223,14 @@ class AppsignViewModel(
   fun updateDefaultDirs(browseDir: String, outputDir: String) =
     viewModelScope.launch {
       settingsRepo.updateDefaultDirs(browseDir, outputDir)
-      _resignState.value = _resignState.value.copy(outputDirectoryPath = outputDir.trim())
+      _resignState.update { it.copy(outputDirectoryPath = outputDir.trim()) }
     }
 
   fun updateSigningDefaults(v1: Boolean, v2: Boolean, v3: Boolean, v31: Boolean, v4: Boolean, align: Boolean) =
     viewModelScope.launch {
       settingsRepo.updateSigningDefaults(v1, v2, v3, v31, v4, align)
-      _resignState.value =
-        _resignState.value.copy(
+      _resignState.update {
+        it.copy(
           enableV1 = v1,
           enableV2 = v2,
           enableV3 = v3,
@@ -233,6 +238,7 @@ class AppsignViewModel(
           enableV4 = v4,
           alignBeforeSign = align,
         )
+      }
     }
 
   // --- VERIFY FLOW ---
@@ -771,8 +777,8 @@ class AppsignViewModel(
   // --- OS SIGN FLOW ---
 
   fun setOsTargetDirectory(path: String, viaRoot: Boolean) {
-    _osSignState.value =
-      _osSignState.value.copy(
+    _osSignState.update {
+      it.copy(
         targetDirPath = path.trim(),
         viaRoot = viaRoot,
         inspectionReport = null,
@@ -780,25 +786,26 @@ class AppsignViewModel(
         errorMessage = null,
         statusMessage = null,
       )
+    }
   }
 
   fun setOsCreateBackups(enabled: Boolean) {
-    _osSignState.value = _osSignState.value.copy(createBackups = enabled)
+    _osSignState.update { it.copy(createBackups = enabled) }
   }
 
   fun openOsStrategyDialog() {
-    _osSignState.value = _osSignState.value.copy(showStrategyDialog = true, errorMessage = null)
+    _osSignState.update { it.copy(showStrategyDialog = true, errorMessage = null) }
   }
 
   fun dismissOsStrategyDialog() {
-    _osSignState.value = _osSignState.value.copy(showStrategyDialog = false)
+    _osSignState.update { it.copy(showStrategyDialog = false) }
   }
 
   fun runOsVerify() {
     val cur = _osSignState.value
     if (cur.targetDirPath.isBlank() || cur.isRunning) return
     viewModelScope.launch {
-      _osSignState.value = cur.copy(isRunning = true, errorMessage = null, statusMessage = null)
+      _osSignState.update { it.copy(isRunning = true, errorMessage = null, statusMessage = null) }
       var resolvedViaRoot = cur.viaRoot
       runCatching {
         coordinator.runOsVerify(
@@ -806,27 +813,28 @@ class AppsignViewModel(
           viaRoot = cur.viaRoot,
           onResolvedRootMode = { usedRoot ->
             resolvedViaRoot = usedRoot
-            _osSignState.value = _osSignState.value.copy(viaRoot = usedRoot)
+            _osSignState.update { it.copy(viaRoot = usedRoot) }
           },
         ) { count, label ->
-          _osSignState.value =
-            _osSignState.value.copy(progressCurrent = count, progressLabel = label)
+          _osSignState.update { it.copy(progressCurrent = count, progressLabel = label) }
         }
       }.onSuccess { report ->
-        _osSignState.value =
-          _osSignState.value.copy(
+        _osSignState.update {
+          it.copy(
             isRunning = false,
             viaRoot = resolvedViaRoot,
             inspectionReport = report,
             progressLabel = "",
           )
+        }
       }.onFailure { err ->
-        _osSignState.value =
-          _osSignState.value.copy(
+        _osSignState.update {
+          it.copy(
             isRunning = false,
             errorMessage = err.message ?: "OS Sign verify failed",
             progressLabel = "",
           )
+        }
       }
     }
   }
@@ -842,14 +850,15 @@ class AppsignViewModel(
     val cur = _osSignState.value
     if (cur.targetDirPath.isBlank() || cur.isRunning) return
     viewModelScope.launch {
-      _osSignState.value =
-        cur.copy(
+      _osSignState.update {
+        it.copy(
           showStrategyDialog = false,
           isRunning = true,
           createBackups = createBackups,
           errorMessage = null,
           statusMessage = null,
         )
+      }
       var resolvedViaRoot = cur.viaRoot
       runCatching {
         coordinator.runOsResign(
@@ -864,31 +873,32 @@ class AppsignViewModel(
           createBackups = createBackups,
           onResolvedRootMode = { usedRoot ->
             resolvedViaRoot = usedRoot
-            _osSignState.value = _osSignState.value.copy(viaRoot = usedRoot)
+            _osSignState.update { it.copy(viaRoot = usedRoot) }
           },
         ) { idx, total, label ->
-          _osSignState.value =
-            _osSignState.value.copy(progressCurrent = idx, progressTotal = total, progressLabel = label)
+          _osSignState.update { it.copy(progressCurrent = idx, progressTotal = total, progressLabel = label) }
         }
       }.onSuccess { report ->
-        val updatedManifest = report.backupManifest ?: _osSignState.value.activeBackupManifest
-        _osSignState.value =
-          _osSignState.value.copy(
+        _osSignState.update { current ->
+          val updatedManifest = report.backupManifest ?: current.activeBackupManifest
+          current.copy(
             isRunning = false,
             viaRoot = resolvedViaRoot,
             resignReport = report,
             activeBackupManifest = updatedManifest,
-            activeBackupViaRoot = if (report.backupManifest != null) resolvedViaRoot else _osSignState.value.activeBackupViaRoot,
+            activeBackupViaRoot = if (report.backupManifest != null) resolvedViaRoot else current.activeBackupViaRoot,
             progressLabel = "",
             statusMessage = "Resigned ${report.totalSucceeded}/${report.totalResigned} artifacts",
           )
+        }
       }.onFailure { err ->
-        _osSignState.value =
-          _osSignState.value.copy(
+        _osSignState.update {
+          it.copy(
             isRunning = false,
             errorMessage = err.message ?: "OS Sign resign failed",
             progressLabel = "",
           )
+        }
       }
     }
   }
@@ -898,8 +908,8 @@ class AppsignViewModel(
     val manifest = cur.activeBackupManifest ?: return
     if (cur.isRunning) return
     viewModelScope.launch {
-      _osSignState.value =
-        cur.copy(
+      _osSignState.update {
+        it.copy(
           isRunning = true,
           progressCurrent = 0,
           progressTotal = manifest.entries.size,
@@ -907,14 +917,14 @@ class AppsignViewModel(
           errorMessage = null,
           statusMessage = null,
         )
+      }
       runCatching {
         coordinator.restoreBackups(manifest, cur.activeBackupViaRoot, isPro = false) { done, total, label ->
-          _osSignState.value =
-            _osSignState.value.copy(progressCurrent = done, progressTotal = total, progressLabel = label)
+          _osSignState.update { it.copy(progressCurrent = done, progressTotal = total, progressLabel = label) }
         }
       }.onSuccess { (count, errors) ->
-        _osSignState.value =
-          _osSignState.value.copy(
+        _osSignState.update {
+          it.copy(
             isRunning = false,
             progressCurrent = 0,
             progressTotal = 0,
@@ -922,17 +932,19 @@ class AppsignViewModel(
             activeBackupManifest = if (errors.isEmpty()) null else manifest,
             resignReport = null,
             statusMessage = "Restored $count file(s) to original state.",
-            errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+            errorMessage = errors.takeIf { errs -> errs.isNotEmpty() }?.joinToString("\n"),
           )
+        }
       }.onFailure { err ->
-        _osSignState.value =
-          _osSignState.value.copy(
+        _osSignState.update {
+          it.copy(
             isRunning = false,
             progressCurrent = 0,
             progressTotal = 0,
             progressLabel = "",
             errorMessage = err.message,
           )
+        }
       }
     }
   }
@@ -942,8 +954,8 @@ class AppsignViewModel(
     val manifest = cur.activeBackupManifest ?: return
     if (cur.isRunning) return
     viewModelScope.launch {
-      _osSignState.value =
-        cur.copy(
+      _osSignState.update {
+        it.copy(
           isRunning = true,
           progressCurrent = 0,
           progressTotal = manifest.entries.size,
@@ -951,31 +963,33 @@ class AppsignViewModel(
           errorMessage = null,
           statusMessage = null,
         )
+      }
       runCatching {
         coordinator.deleteBackups(manifest, cur.activeBackupViaRoot, isPro = false) { done, total, label ->
-          _osSignState.value =
-            _osSignState.value.copy(progressCurrent = done, progressTotal = total, progressLabel = label)
+          _osSignState.update { it.copy(progressCurrent = done, progressTotal = total, progressLabel = label) }
         }
       }.onSuccess { (count, errors) ->
-        _osSignState.value =
-          _osSignState.value.copy(
+        _osSignState.update {
+          it.copy(
             isRunning = false,
             progressCurrent = 0,
             progressTotal = 0,
             progressLabel = "",
             activeBackupManifest = if (errors.isEmpty()) null else manifest,
             statusMessage = "Deleted $count .appsign.bak backup file(s).",
-            errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+            errorMessage = errors.takeIf { errs -> errs.isNotEmpty() }?.joinToString("\n"),
           )
+        }
       }.onFailure { err ->
-        _osSignState.value =
-          _osSignState.value.copy(
+        _osSignState.update {
+          it.copy(
             isRunning = false,
             progressCurrent = 0,
             progressTotal = 0,
             progressLabel = "",
             errorMessage = err.message,
           )
+        }
       }
     }
   }
@@ -983,15 +997,14 @@ class AppsignViewModel(
   // --- OS SIGN PRO FLOW ---
 
   fun setOsProSourceMode(mode: OsProSourceMode) {
-    val cur = _osSignProState.value
-    if (cur.sourceMode == mode) return
-    val seededPartitions =
-      if (mode == OsProSourceMode.MULTI_PARTITION && cur.partitionPaths.isEmpty() && cur.targetDirPath.isNotBlank()) {
-        listOf(cur.targetDirPath.trim())
-      } else {
-        cur.partitionPaths
-      }
-    _osSignProState.value =
+    _osSignProState.update { cur ->
+      if (cur.sourceMode == mode) return@update cur
+      val seededPartitions =
+        if (mode == OsProSourceMode.MULTI_PARTITION && cur.partitionPaths.isEmpty() && cur.targetDirPath.isNotBlank()) {
+          listOf(cur.targetDirPath.trim())
+        } else {
+          cur.partitionPaths
+        }
       cur.copy(
         sourceMode = mode,
         partitionPaths = seededPartitions,
@@ -1001,11 +1014,12 @@ class AppsignViewModel(
         errorMessage = null,
         statusMessage = null,
       )
+    }
   }
 
   fun setOsProTargetDirectory(path: String, viaRoot: Boolean) {
-    _osSignProState.value =
-      _osSignProState.value.copy(
+    _osSignProState.update {
+      it.copy(
         targetDirPath = path.trim(),
         viaRoot = viaRoot,
         inspectionReport = null,
@@ -1014,13 +1028,13 @@ class AppsignViewModel(
         errorMessage = null,
         statusMessage = null,
       )
+    }
   }
 
   fun addOsProPartition(path: String, viaRoot: Boolean) {
     val clean = path.trim().trimEnd('/').ifBlank { return }
-    val cur = _osSignProState.value
-    if (clean in cur.partitionPaths) return
-    _osSignProState.value =
+    _osSignProState.update { cur ->
+      if (clean in cur.partitionPaths) return@update cur
       cur.copy(
         partitionPaths = cur.partitionPaths + clean,
         viaRoot = cur.viaRoot || viaRoot,
@@ -1030,11 +1044,11 @@ class AppsignViewModel(
         errorMessage = null,
         statusMessage = null,
       )
+    }
   }
 
   fun removeOsProPartition(path: String) {
-    val cur = _osSignProState.value
-    _osSignProState.value =
+    _osSignProState.update { cur ->
       cur.copy(
         partitionPaths = cur.partitionPaths.filterNot { it == path },
         inspectionReport = null,
@@ -1043,40 +1057,43 @@ class AppsignViewModel(
         errorMessage = null,
         statusMessage = null,
       )
+    }
   }
 
   fun toggleOsProGroupSelection(groupId: String) {
-    val cur = _osSignProState.value
-    val updated =
-      if (groupId in cur.selectedGroupIds) cur.selectedGroupIds - groupId
-      else cur.selectedGroupIds + groupId
-    _osSignProState.value = cur.copy(selectedGroupIds = updated)
+    _osSignProState.update { cur ->
+      val updated =
+        if (groupId in cur.selectedGroupIds) cur.selectedGroupIds - groupId
+        else cur.selectedGroupIds + groupId
+      cur.copy(selectedGroupIds = updated)
+    }
   }
 
   fun selectAllCriticalAospGroups() {
-    val cur = _osSignProState.value
-    val report = cur.inspectionReport ?: return
-    val criticalIds =
-      report.groups.filter { it.disposition == OsDisposition.CRITICAL_AOSP }.map { it.groupId }.toSet()
-    _osSignProState.value = cur.copy(selectedGroupIds = criticalIds)
+    _osSignProState.update { cur ->
+      val report = cur.inspectionReport ?: return@update cur
+      val criticalIds =
+        report.groups.filter { it.disposition == OsDisposition.CRITICAL_AOSP }.map { it.groupId }.toSet()
+      cur.copy(selectedGroupIds = criticalIds)
+    }
   }
 
   fun openOsProStrategyDialog() {
-    _osSignProState.value = _osSignProState.value.copy(showStrategyDialog = true, errorMessage = null)
+    _osSignProState.update { it.copy(showStrategyDialog = true, errorMessage = null) }
   }
 
   fun dismissOsProStrategyDialog() {
-    _osSignProState.value = _osSignProState.value.copy(showStrategyDialog = false)
+    _osSignProState.update { it.copy(showStrategyDialog = false) }
   }
 
   fun clearOsProLogs() {
-    _osSignProState.value = _osSignProState.value.copy(logs = emptyList())
+    _osSignProState.update { it.copy(logs = emptyList()) }
   }
 
   private fun appendOsProLog(entry: OsProLogEntry) {
-    val cur = _osSignProState.value
-    val appended = (cur.logs + entry).takeLast(800)
-    _osSignProState.value = cur.copy(logs = appended)
+    _osSignProState.update { cur ->
+      cur.copy(logs = (cur.logs + entry).takeLast(800))
+    }
   }
 
   private fun appendOsProUiLog(level: OsProLogLevel, message: String) {
@@ -1100,8 +1117,8 @@ class AppsignViewModel(
     val cur = _osSignProState.value
     if (!hasOsProTarget(cur) || cur.isRunning) return
     viewModelScope.launch {
-      _osSignProState.value =
-        cur.copy(
+      _osSignProState.update {
+        it.copy(
           isRunning = true,
           progressCurrent = 0,
           progressTotal = 0,
@@ -1111,6 +1128,7 @@ class AppsignViewModel(
           statusMessage = null,
           resignReport = null,
         )
+      }
       var resolvedViaRoot = cur.viaRoot
       runCatching {
         coordinator.runOsProVerify(
@@ -1120,12 +1138,11 @@ class AppsignViewModel(
           viaRoot = cur.viaRoot,
           onResolvedRootMode = { usedRoot ->
             resolvedViaRoot = usedRoot
-            _osSignProState.value = _osSignProState.value.copy(viaRoot = usedRoot)
+            _osSignProState.update { it.copy(viaRoot = usedRoot) }
           },
           onLog = { entry -> appendOsProLog(entry) },
         ) { count, label ->
-          _osSignProState.value =
-            _osSignProState.value.copy(progressCurrent = count, progressLabel = label)
+          _osSignProState.update { it.copy(progressCurrent = count, progressLabel = label) }
         }
       }.onSuccess { report ->
         val defaultSelected =
@@ -1133,8 +1150,8 @@ class AppsignViewModel(
             .filter { it.disposition == OsDisposition.CRITICAL_AOSP }
             .map { it.groupId }
             .toSet()
-        _osSignProState.value =
-          _osSignProState.value.copy(
+        _osSignProState.update {
+          it.copy(
             isRunning = false,
             viaRoot = resolvedViaRoot,
             inspectionReport = report,
@@ -1143,17 +1160,19 @@ class AppsignViewModel(
             progressTotal = 0,
             progressLabel = "",
           )
+        }
       }.onFailure { err ->
         val msg = err.message ?: "OS SIGN PRO verify failed"
         appendOsProUiLog(OsProLogLevel.ERROR, msg)
-        _osSignProState.value =
-          _osSignProState.value.copy(
+        _osSignProState.update {
+          it.copy(
             isRunning = false,
             errorMessage = msg,
             progressCurrent = 0,
             progressTotal = 0,
             progressLabel = "",
           )
+        }
       }
     }
   }
@@ -1169,8 +1188,8 @@ class AppsignViewModel(
     val cur = _osSignProState.value
     if (!hasOsProTarget(cur) || cur.isRunning) return
     viewModelScope.launch {
-      _osSignProState.value =
-        cur.copy(
+      _osSignProState.update {
+        it.copy(
           showStrategyDialog = false,
           isRunning = true,
           progressCurrent = 0,
@@ -1180,6 +1199,7 @@ class AppsignViewModel(
           errorMessage = null,
           statusMessage = null,
         )
+      }
       var resolvedViaRoot = cur.viaRoot
       runCatching {
         coordinator.runOsProResign(
@@ -1197,22 +1217,21 @@ class AppsignViewModel(
           createBackups = createBackups,
           onResolvedRootMode = { usedRoot ->
             resolvedViaRoot = usedRoot
-            _osSignProState.value = _osSignProState.value.copy(viaRoot = usedRoot)
+            _osSignProState.update { it.copy(viaRoot = usedRoot) }
           },
           onLog = { entry -> appendOsProLog(entry) },
         ) { idx, total, label ->
-          _osSignProState.value =
-            _osSignProState.value.copy(progressCurrent = idx, progressTotal = total, progressLabel = label)
+          _osSignProState.update { it.copy(progressCurrent = idx, progressTotal = total, progressLabel = label) }
         }
       }.onSuccess { report ->
-        val updatedManifest = report.backupManifest ?: _osSignProState.value.activeBackupManifest
-        _osSignProState.value =
-          _osSignProState.value.copy(
+        _osSignProState.update { current ->
+          val updatedManifest = report.backupManifest ?: current.activeBackupManifest
+          current.copy(
             isRunning = false,
             viaRoot = resolvedViaRoot,
             resignReport = report,
             activeBackupManifest = updatedManifest,
-            activeBackupViaRoot = if (report.backupManifest != null) resolvedViaRoot else _osSignProState.value.activeBackupViaRoot,
+            activeBackupViaRoot = if (report.backupManifest != null) resolvedViaRoot else current.activeBackupViaRoot,
             archivedKeyPaths = report.generatedAskPaths,
             progressCurrent = 0,
             progressTotal = 0,
@@ -1220,17 +1239,19 @@ class AppsignViewModel(
             statusMessage =
               "PRO: ${report.totalSucceeded}/${report.totalResigned} resignés • ${report.removedSidecarPaths.size} sidecars nettoyés",
           )
+        }
       }.onFailure { err ->
         val msg = err.message ?: "OS SIGN PRO resign failed"
         appendOsProUiLog(OsProLogLevel.ERROR, msg)
-        _osSignProState.value =
-          _osSignProState.value.copy(
+        _osSignProState.update {
+          it.copy(
             isRunning = false,
             errorMessage = msg,
             progressCurrent = 0,
             progressTotal = 0,
             progressLabel = "",
           )
+        }
       }
     }
   }
@@ -1240,8 +1261,8 @@ class AppsignViewModel(
     val manifest = cur.activeBackupManifest ?: return
     if (cur.isRunning) return
     viewModelScope.launch {
-      _osSignProState.value =
-        cur.copy(
+      _osSignProState.update {
+        it.copy(
           isRunning = true,
           progressCurrent = 0,
           progressTotal = manifest.entries.size,
@@ -1249,19 +1270,19 @@ class AppsignViewModel(
           errorMessage = null,
           statusMessage = null,
         )
+      }
       appendOsProUiLog(OsProLogLevel.INFO, "Restauration de ${manifest.entries.size} sauvegarde(s) .appsign.bak...")
       runCatching {
         coordinator.restoreBackups(manifest, cur.activeBackupViaRoot, isPro = true) { done, total, label ->
-          _osSignProState.value =
-            _osSignProState.value.copy(progressCurrent = done, progressTotal = total, progressLabel = label)
+          _osSignProState.update { it.copy(progressCurrent = done, progressTotal = total, progressLabel = label) }
         }
       }.onSuccess { (count, errors) ->
         appendOsProUiLog(
           if (errors.isEmpty()) OsProLogLevel.OK else OsProLogLevel.WARN,
           "Restauration terminée : $count fichier(s) remis à l'état initial.",
         )
-        _osSignProState.value =
-          _osSignProState.value.copy(
+        _osSignProState.update {
+          it.copy(
             isRunning = false,
             progressCurrent = 0,
             progressTotal = 0,
@@ -1269,18 +1290,20 @@ class AppsignViewModel(
             activeBackupManifest = if (errors.isEmpty()) null else manifest,
             resignReport = null,
             statusMessage = "Restored $count file(s) to original state.",
-            errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+            errorMessage = errors.takeIf { errs -> errs.isNotEmpty() }?.joinToString("\n"),
           )
+        }
       }.onFailure { err ->
         appendOsProUiLog(OsProLogLevel.ERROR, err.message ?: "Restore error")
-        _osSignProState.value =
-          _osSignProState.value.copy(
+        _osSignProState.update {
+          it.copy(
             isRunning = false,
             progressCurrent = 0,
             progressTotal = 0,
             progressLabel = "",
             errorMessage = err.message,
           )
+        }
       }
     }
   }
@@ -1290,8 +1313,8 @@ class AppsignViewModel(
     val manifest = cur.activeBackupManifest ?: return
     if (cur.isRunning) return
     viewModelScope.launch {
-      _osSignProState.value =
-        cur.copy(
+      _osSignProState.update {
+        it.copy(
           isRunning = true,
           progressCurrent = 0,
           progressTotal = manifest.entries.size,
@@ -1299,37 +1322,39 @@ class AppsignViewModel(
           errorMessage = null,
           statusMessage = null,
         )
+      }
       appendOsProUiLog(OsProLogLevel.INFO, "Suppression de ${manifest.entries.size} fichier(s) .appsign.bak...")
       runCatching {
         coordinator.deleteBackups(manifest, cur.activeBackupViaRoot, isPro = true) { done, total, label ->
-          _osSignProState.value =
-            _osSignProState.value.copy(progressCurrent = done, progressTotal = total, progressLabel = label)
+          _osSignProState.update { it.copy(progressCurrent = done, progressTotal = total, progressLabel = label) }
         }
       }.onSuccess { (count, errors) ->
         appendOsProUiLog(
           if (errors.isEmpty()) OsProLogLevel.OK else OsProLogLevel.WARN,
           "$count fichier(s) .appsign.bak supprimé(s).",
         )
-        _osSignProState.value =
-          _osSignProState.value.copy(
+        _osSignProState.update {
+          it.copy(
             isRunning = false,
             progressCurrent = 0,
             progressTotal = 0,
             progressLabel = "",
             activeBackupManifest = if (errors.isEmpty()) null else manifest,
             statusMessage = "Deleted $count .appsign.bak backup file(s).",
-            errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+            errorMessage = errors.takeIf { errs -> errs.isNotEmpty() }?.joinToString("\n"),
           )
+        }
       }.onFailure { err ->
         appendOsProUiLog(OsProLogLevel.ERROR, err.message ?: "Delete bak error")
-        _osSignProState.value =
-          _osSignProState.value.copy(
+        _osSignProState.update {
+          it.copy(
             isRunning = false,
             progressCurrent = 0,
             progressTotal = 0,
             progressLabel = "",
             errorMessage = err.message,
           )
+        }
       }
     }
   }

@@ -56,6 +56,28 @@ jobs:
       - name: Run Android Robolectric & unit tests
         run: gradle :app:testDebugUnitTest --no-configuration-cache --console=plain --stacktrace
 
+      - name: Print failed Android test details
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"))
+          print(f"Found {len(files)} JUnit XML files")
+          for path in files:
+              tree = ET.parse(path)
+              root = tree.getroot()
+              for tc in root.findall("testcase"):
+                  for tag in ("failure", "error"):
+                      for node in tc.findall(tag):
+                          print(f"::error::{tc.attrib.get('classname')}.{tc.attrib.get('name')}: {node.attrib.get('message', '')}")
+                          if node.text:
+                              print(node.text.strip())
+              syserr = root.find("system-err")
+              if syserr is not None and syserr.text and ("Exception" in syserr.text or "FAILURE" in syserr.text):
+                  print(f"--- system-err ({path}) ---")
+                  print(syserr.text[-4000:])
+          PY
+
       - name: Upload Android test reports on failure
         if: failure()
         uses: actions/upload-artifact@v4

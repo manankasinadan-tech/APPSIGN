@@ -998,4 +998,103 @@ class ResignProAndOsSignTest {
       tmpDir.deleteRecursively()
     }
   }
+
+  @Test
+  fun `osSignPro handles minimal 4-byte manifest APK through identity resign, restore, clone resign, and delete bak`() {
+    val tmpDir = Files.createTempDirectory("ossign_pro_minimal_").toFile()
+    try {
+      val platKey =
+        AskKeyManager.unlockAsk(
+          AskKeyManager.createAsk(
+            CreateAskOptions(alias = "pro-min-plat", algorithm = KeyAlgorithm.RSA_2048, commonName = "MinPlatform"),
+          ),
+          null,
+        )
+      val unsigned = File(tmpDir, "tmp.apk").also { createMinimalApk(it) }
+      val sysApk = File(tmpDir, "rom/priv-app/SysUI/SysUI.apk")
+      assertTrue(
+        ApkSignerEngine.resign(
+            unsigned,
+            sysApk,
+            platKey,
+            SigningOptions(enableV1 = true, enableV2 = true, enableV3 = true),
+          )
+          .success
+      )
+      unsigned.delete()
+      val origBytes = sysApk.readBytes()
+
+      val odexFile = File(tmpDir, "rom/priv-app/SysUI/oat/arm64/SysUI.odex").apply {
+        parentFile?.mkdirs()
+        writeBytes(byteArrayOf(1, 2, 3))
+      }
+      val fsvFile = File(tmpDir, "rom/priv-app/SysUI/SysUI.apk.fsv_meta").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+
+      val hexUpper = CryptoSupport.encodeCertHexDer(platKey.certificate, uppercase = true)
+      val macXml = File(tmpDir, "rom/etc/permissions/mac_permissions.xml").apply { parentFile?.mkdirs() }
+      macXml.writeText("""<policy><signer signature="$hexUpper"><seinfo value="plat"/></signer></policy>""")
+
+      val sym = File(tmpDir, "rom/priv-app/SysUI/link.apk").toPath()
+      Files.createSymbolicLink(sym, sysApk.toPath())
+
+      val romDir = File(tmpDir, "rom")
+      val inspection = OsSignProEngine.analyzeDirectoryPro(rootDir = romDir)
+      assertEquals(1, inspection.groups.size)
+      assertEquals(OsDisposition.CRITICAL_AOSP, inspection.groups.first().disposition)
+      val criticalIds = inspection.groups.map { it.groupId }.toSet()
+
+      val askOutDir = File(tmpDir, "ask_out")
+      val firstResign =
+        OsSignProEngine.executeResignPro(
+          inspection = inspection,
+          selectedGroupIds = criticalIds,
+          plan =
+            OsResignPlan(
+              strategy = OsResignKeyStrategy.CREATE_WITH_IDENTITIES,
+              identityPerGroup =
+                inspection.groups.associate { g ->
+                  g.groupId to IdentityInput(alias = "os_${g.groupId}", commonName = "Custom ${g.label}")
+                },
+              createBackups = true,
+            ),
+          askOutputDir = askOutDir,
+        )
+      assertEquals(1, firstResign.totalSucceeded)
+      assertEquals(0, firstResign.totalFailed)
+      assertTrue(firstResign.coherenceReport?.passed == true)
+      assertFalse(odexFile.exists())
+      assertFalse(fsvFile.exists())
+      assertTrue(Files.isSymbolicLink(sym))
+
+      val manifest1 = firstResign.backupManifest!!
+      val (restored, restoreErrs) = OsSignResignEngine.restoreFromBackups(manifest1)
+      assertTrue(restoreErrs.isEmpty())
+      assertTrue(restored >= 4)
+      assertTrue(origBytes.contentEquals(sysApk.readBytes()))
+      assertTrue(odexFile.exists())
+      assertTrue(fsvFile.exists())
+
+      val secondClone =
+        OsSignProEngine.executeResignPro(
+          inspection = inspection,
+          selectedGroupIds = criticalIds,
+          plan = OsResignPlan(strategy = OsResignKeyStrategy.CLONE_DETECTED_KEYS, createBackups = true),
+          askOutputDir = askOutDir,
+        )
+      assertEquals(1, secondClone.totalSucceeded)
+      assertEquals(0, secondClone.totalFailed)
+      assertTrue(secondClone.coherenceReport?.passed == true)
+      assertFalse(odexFile.exists())
+      assertFalse(fsvFile.exists())
+
+      val manifest2 = secondClone.backupManifest!!
+      val (deleted, deleteErrs) = OsSignResignEngine.deleteBackups(manifest2)
+      assertTrue(deleteErrs.isEmpty())
+      assertEquals(manifest2.entries.size, deleted)
+      assertFalse(File("${sysApk.absolutePath}${OsSignResignEngine.BACKUP_SUFFIX}").exists())
+      assertTrue(Files.isSymbolicLink(sym))
+    } finally {
+      tmpDir.deleteRecursively()
+    }
+  }
 }

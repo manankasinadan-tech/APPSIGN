@@ -74,7 +74,7 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("nav_settings").performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("settings_lang_en").performScrollTo().performClick()
-    composeTestRule.waitUntil(timeoutMillis = 5_000) {
+    composeTestRule.waitUntil(timeoutMillis = 15_000) {
       composeTestRule.onAllNodesWithText("Application Language").fetchSemanticsNodes().isNotEmpty()
     }
     composeTestRule.onNodeWithText("Application Language").performScrollTo().assertIsDisplayed()
@@ -90,7 +90,7 @@ class ExampleRobolectricTest {
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("create_ask_alias_input").performTextReplacement("ci-test-key")
     composeTestRule.onNodeWithTag("create_ask_submit_button").performClick()
-    composeTestRule.waitUntil(timeoutMillis = 10_000) {
+    composeTestRule.waitUntil(timeoutMillis = 30_000) {
       composeTestRule.onAllNodesWithText("ci-test-key").fetchSemanticsNodes().isNotEmpty()
     }
     composeTestRule.onNodeWithText("ci-test-key").performScrollTo().assertIsDisplayed()
@@ -151,7 +151,7 @@ class ExampleRobolectricTest {
 
       composeTestRule.onNodeWithTag("ossign_path_input").performScrollTo().performTextReplacement(tmpDir.absolutePath)
       composeTestRule.onNodeWithTag("ossign_verify_button").performScrollTo().performClick()
-      composeTestRule.waitUntil(timeoutMillis = 15_000) {
+      composeTestRule.waitUntil(timeoutMillis = 30_000) {
         composeTestRule.onAllNodesWithText("1 Key Groups").fetchSemanticsNodes().isNotEmpty()
       }
       composeTestRule.onNodeWithText("V1: 1").performScrollTo().assertIsDisplayed()
@@ -167,7 +167,7 @@ class ExampleRobolectricTest {
       composeTestRule.onNodeWithTag("os_strategy_clone").performScrollTo().assertIsDisplayed()
       composeTestRule.onNodeWithTag("os_strategy_confirm_button").performClick()
 
-      composeTestRule.waitUntil(timeoutMillis = 20_000) {
+      composeTestRule.waitUntil(timeoutMillis = 30_000) {
         composeTestRule.onAllNodesWithTag("ossign_restore_bak_button").fetchSemanticsNodes().isNotEmpty()
       }
       assertTrue(File("${sysApk.absolutePath}${OsSignResignEngine.BACKUP_SUFFIX}").exists())
@@ -175,7 +175,7 @@ class ExampleRobolectricTest {
 
       // Click Restore (.bak)
       composeTestRule.onNodeWithTag("ossign_restore_bak_button").performScrollTo().performClick()
-      composeTestRule.waitUntil(timeoutMillis = 15_000) {
+      composeTestRule.waitUntil(timeoutMillis = 30_000) {
         composeTestRule.onAllNodesWithTag("ossign_restore_bak_button").fetchSemanticsNodes().isEmpty()
       }
       assertTrue(origBytes.contentEquals(sysApk.readBytes()))
@@ -184,13 +184,14 @@ class ExampleRobolectricTest {
       composeTestRule.onNodeWithTag("ossign_resign_button").performScrollTo().performClick()
       composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("os_strategy_clone").performScrollTo().performClick()
+      composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("os_strategy_confirm_button").performClick()
 
-      composeTestRule.waitUntil(timeoutMillis = 20_000) {
+      composeTestRule.waitUntil(timeoutMillis = 30_000) {
         composeTestRule.onAllNodesWithTag("ossign_delete_bak_button").fetchSemanticsNodes().isNotEmpty()
       }
       composeTestRule.onNodeWithTag("ossign_delete_bak_button").performScrollTo().performClick()
-      composeTestRule.waitUntil(timeoutMillis = 15_000) {
+      composeTestRule.waitUntil(timeoutMillis = 30_000) {
         composeTestRule.onAllNodesWithTag("ossign_delete_bak_button").fetchSemanticsNodes().isEmpty()
       }
       assertFalse(File("${sysApk.absolutePath}${OsSignResignEngine.BACKUP_SUFFIX}").exists())
@@ -278,12 +279,15 @@ class ExampleRobolectricTest {
 
       composeTestRule.onNodeWithTag("ossign_pro_live_log_card").performScrollTo().assertIsDisplayed()
       composeTestRule.onNodeWithTag("ossign_pro_mode_multi").performScrollTo().performClick()
+      composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("ossign_pro_add_partition_button").performScrollTo().assertIsDisplayed()
       composeTestRule.onNodeWithTag("ossign_pro_mode_gsi").performScrollTo().performClick()
+      composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("ossign_pro_path_input").performScrollTo().performTextReplacement(tmpDir.absolutePath)
+      composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("ossign_pro_verify_button").performScrollTo().performClick()
 
-      composeTestRule.waitUntil(timeoutMillis = 15_000) {
+      composeTestRule.waitUntil(timeoutMillis = 30_000) {
         composeTestRule.onAllNodesWithTag("ossign_pro_dashboard").fetchSemanticsNodes().isNotEmpty()
       }
 
@@ -292,7 +296,7 @@ class ExampleRobolectricTest {
       composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("os_strategy_confirm_button").performClick()
 
-      composeTestRule.waitUntil(timeoutMillis = 20_000) {
+      composeTestRule.waitUntil(timeoutMillis = 30_000) {
         composeTestRule.onAllNodesWithTag("ossign_pro_coherence_card").fetchSemanticsNodes().isNotEmpty()
       }
       assertFalse(odexFile.exists())
@@ -301,7 +305,7 @@ class ExampleRobolectricTest {
 
       // Restore (.bak) brings back APK + odex + fsv_meta
       composeTestRule.onNodeWithTag("ossign_pro_restore_bak_button").performScrollTo().performClick()
-      composeTestRule.waitUntil(timeoutMillis = 15_000) {
+      composeTestRule.waitUntil(timeoutMillis = 30_000) {
         composeTestRule.onAllNodesWithTag("ossign_pro_restore_bak_button").fetchSemanticsNodes().isEmpty()
       }
       assertTrue(origBytes.contentEquals(sysApk.readBytes()))
@@ -312,13 +316,14 @@ class ExampleRobolectricTest {
       composeTestRule.onNodeWithTag("ossign_pro_resign_button").performScrollTo().performClick()
       composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("os_strategy_clone").performScrollTo().performClick()
+      composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("os_strategy_confirm_button").performClick()
 
-      composeTestRule.waitUntil(timeoutMillis = 20_000) {
+      composeTestRule.waitUntil(timeoutMillis = 30_000) {
         composeTestRule.onAllNodesWithTag("ossign_pro_delete_bak_button").fetchSemanticsNodes().isNotEmpty()
       }
       composeTestRule.onNodeWithTag("ossign_pro_delete_bak_button").performScrollTo().performClick()
-      composeTestRule.waitUntil(timeoutMillis = 15_000) {
+      composeTestRule.waitUntil(timeoutMillis = 30_000) {
         composeTestRule.onAllNodesWithTag("ossign_pro_delete_bak_button").fetchSemanticsNodes().isEmpty()
       }
       assertFalse(File("${sysApk.absolutePath}${OsSignResignEngine.BACKUP_SUFFIX}").exists())

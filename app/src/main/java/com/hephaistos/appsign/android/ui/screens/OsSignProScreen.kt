@@ -557,7 +557,7 @@ private fun OsProLiveLogCard(
 
   LaunchedEffect(filteredLogs.size) {
     if (filteredLogs.isNotEmpty()) {
-      listState.animateScrollToItem(filteredLogs.lastIndex)
+      listState.scrollToItem(filteredLogs.lastIndex)
     }
   }
 
